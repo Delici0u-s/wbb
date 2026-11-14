@@ -8,12 +8,12 @@ version = "0.1.6"
 description = "Render a live website into an off-screen pixel buffer and expose it as a programmable primitive"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "MPL-2.0" }
 authors = [{ name = "Delicious", email = "singularitwenty@proton.me" }]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
 ]
 dependencies = [
     "numpy>=1.24",

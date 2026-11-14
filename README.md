@@ -456,7 +456,9 @@ If `always_on_top`/`set_position()` seem to do nothing, the startup log says why
 
 ## License
 
-MIT. See `LICENSE`.
+[Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/) (MPL-2.0). See `LICENSE`.
+
+In short: you can use wbb in any project, open or closed, under any license. If you distribute a modified version of wbb's own files, those files stay under MPL-2.0 and their source must be made available. Releases up to and including 0.1.6 were published under MIT and remain available under MIT.
 
 ## Contributing
 
