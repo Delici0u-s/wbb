@@ -28,7 +28,6 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Optional
 
 from .. import _compat
 from .x11_props import window_depth, x11_connection
@@ -45,7 +44,7 @@ _VISUAL_ENV = "SDL_VIDEO_X11_VISUALID"
 #: Value of _VISUAL_ENV when wbb last started SDL video, i.e. the visual
 #: every window created since then gets. None: unknown (video not started
 #: by wbb) or started without a forced visual.
-_video_init_visual: Optional[str] = None
+_video_init_visual: str | None = None
 
 
 def note_video_init() -> None:
@@ -59,7 +58,7 @@ class AlphaPreparation:
     """What `prepare()` managed to set up, for logging and for `verify()`."""
 
     requested: bool
-    x11_visual_id: Optional[int] = None
+    x11_visual_id: int | None = None
     gl_alpha_requested: bool = False
 
     def describe(self) -> str:
@@ -74,7 +73,7 @@ class AlphaPreparation:
         return "; ".join(bits)
 
 
-def find_argb_visual_id(display_name: Optional[str] = None) -> Optional[int]:
+def find_argb_visual_id(display_name: str | None = None) -> int | None:
     """Return a depth-32 TrueColor visual id on the default screen, or None."""
     with x11_connection(display_name) as disp:
         if disp is None:
@@ -95,7 +94,7 @@ def find_argb_visual_id(display_name: Optional[str] = None) -> Optional[int]:
 def prepare(
     requested: bool,
     *,
-    display_name: Optional[str] = None,
+    display_name: str | None = None,
     live_windows: int = 0,
 ) -> AlphaPreparation:
     """Set the pre-creation SDL hints/attributes. Call before SDL_CreateWindow.
@@ -115,7 +114,7 @@ def prepare(
     if not requested:
         return AlphaPreparation(requested=False)
 
-    import sdl2  # noqa: PLC0415
+    import sdl2
 
     already_up = bool(sdl2.SDL_WasInit(sdl2.SDL_INIT_VIDEO))
 
@@ -194,7 +193,7 @@ def clear_hints() -> None:
     return
 
 
-def verify(handle: object, *, display_name: Optional[str] = None) -> Optional[bool]:
+def verify(handle: object, *, display_name: str | None = None) -> bool | None:
     """Did the created window actually get a 32-bit visual?
 
     True/False on X11, None when it cannot be determined (native
@@ -227,7 +226,7 @@ def configure_renderer(renderer: object, alpha: bool) -> None:
     if _compat.LEGACY_RENDER_CONFIG:
         log.debug("alpha: WBB_LEGACY_RENDER_CONFIG set; leaving renderer state alone")
         return
-    import sdl2  # noqa: PLC0415
+    import sdl2
 
     sdl2.SDL_SetRenderDrawBlendMode(renderer, sdl2.SDL_BLENDMODE_NONE)
     sdl2.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0 if alpha else 255)
@@ -242,6 +241,6 @@ def configure_texture(texture: object) -> None:
     """
     if _compat.LEGACY_RENDER_CONFIG:
         return
-    import sdl2  # noqa: PLC0415
+    import sdl2
 
     sdl2.SDL_SetTextureBlendMode(texture, sdl2.SDL_BLENDMODE_NONE)

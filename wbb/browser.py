@@ -36,7 +36,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Optional, Union, overload
+from typing import Any, overload
 
 import websockets
 
@@ -89,16 +89,15 @@ def _windows_paths() -> tuple[list[Path], list[Path]]:
     return chrome, edge
 
 
-def _windows_app_path(exe: str) -> Optional[str]:
+def _windows_app_path(exe: str) -> str | None:
     """Look `exe` up in the registry's App Paths, where installers register it.
 
     Catches installs in non-default locations that neither PATH nor the
     fixed directories cover.
     """
-    try:
-        import winreg  # noqa: PLC0415 — Windows-only stdlib module
-    except ImportError:
+    if sys.platform != "win32":
         return None
+    import winreg
     key = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         try:
@@ -232,9 +231,9 @@ class BrowserBridge:
         height: int = 720,
         screencast_quality: int = 80,
         screencast_max_fps: int = 30,
-        enable_input: Optional[bool] = None,
-        headless_args: Optional[list[str]] = None,
-        extra_headers: Optional[dict[str, str]] = None,
+        enable_input: bool | None = None,
+        headless_args: list[str] | None = None,
+        extra_headers: dict[str, str] | None = None,
         screencast_format: str = "jpeg",
         transparent_background: bool = False,
         ack_after_write: bool = True,
@@ -270,16 +269,16 @@ class BrowserBridge:
         if extra_headers:
             self._header_groups["__initial__"] = dict(extra_headers)
 
-        self._proc: Optional[subprocess.Popen[bytes]] = None
-        self._ws: Optional[websockets.ClientConnection] = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._ws: websockets.ClientConnection | None = None
         self._cmd_id = 0
-        self._session_id: Optional[str] = None
+        self._session_id: str | None = None
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._hooks = _HookRegistry()
-        self._recv_task: Optional[asyncio.Task[None]] = None
+        self._recv_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
-        self._drainer: Optional[threading.Thread] = None
+        self._drainer: threading.Thread | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -305,7 +304,8 @@ class BrowserBridge:
         # the session is attached.
         args += ["about:blank", *self._extra_args]
         log.debug("Launching: %s", " ".join(args))
-        self._proc = subprocess.Popen(
+        # Popen only forks/execs; nothing here waits on the child.
+        self._proc = subprocess.Popen(  # noqa: ASYNC220
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -479,7 +479,8 @@ class BrowserBridge:
         for line in self._proc.stderr:
             decoded = line.decode(errors="replace")
             if "DevTools listening on" in decoded:
-                return decoded.split("DevTools listening on")[-1].strip()
+                url: str = decoded.split("DevTools listening on")[-1].strip()
+                return url
         raise RuntimeError("Chrome did not emit a DevTools URL")
 
     def _fail_pending(self, exc: BaseException) -> None:
@@ -542,7 +543,7 @@ class BrowserBridge:
                 with suppress(Exception):
                     await asyncio.wait_for(loop.run_in_executor(None, self._proc.wait), timeout=2)
 
-    async def __aenter__(self) -> "BrowserBridge":
+    async def __aenter__(self) -> BrowserBridge:  # noqa: PYI034 (no typing.Self on 3.10)
         await self.start()
         return self
 
@@ -883,9 +884,9 @@ class BrowserBridge:
 
     async def click_element(
         self,
-        selector: Optional[str] = None,
+        selector: str | None = None,
         *,
-        text: Optional[str] = None,
+        text: str | None = None,
         nth: int = 0,
         scroll_into_view: bool = False,
         timeout: float = 5.0,
@@ -990,22 +991,22 @@ class BrowserBridge:
     @overload
     async def get_bounds(
         self,
-        selector: Optional[str] = None,
+        selector: str | None = None,
         *,
-        text: Optional[str] = None,
+        text: str | None = None,
         nth: int = 0,
         detail: bool = False,
         scroll_into_view: bool = False,
         timeout: float = 5.0,
         poll_interval: float = 0.15,
-    ) -> Optional[dict[str, Any]]: ...
+    ) -> dict[str, Any] | None: ...
 
     @overload
     async def get_bounds(
         self,
-        selector: Optional[str] = None,
+        selector: str | None = None,
         *,
-        text: Optional[str] = None,
+        text: str | None = None,
         nth: None,
         detail: bool = False,
         scroll_into_view: bool = False,
@@ -1015,15 +1016,15 @@ class BrowserBridge:
 
     async def get_bounds(
         self,
-        selector: Optional[str] = None,
+        selector: str | None = None,
         *,
-        text: Optional[str] = None,
-        nth: Optional[int] = 0,
+        text: str | None = None,
+        nth: int | None = 0,
         detail: bool = False,
         scroll_into_view: bool = False,
         timeout: float = 5.0,
         poll_interval: float = 0.15,
-    ) -> Union[dict[str, Any], list[dict[str, Any]], None]:
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
         """
         Resolve element(s) by *selector* and/or *text* and return their
         bounding box(es), without clicking anything.
@@ -1149,7 +1150,7 @@ class BrowserBridge:
 
         elapsed = 0.0
         while True:
-            boxes = await self.eval(finder_js, await_promise=False)
+            boxes: list[dict[str, Any]] = await self.eval(finder_js, await_promise=False)
             if boxes:  # non-empty list — at least one element resolved
                 break
             if elapsed >= timeout:
@@ -1184,7 +1185,7 @@ class BrowserBridge:
         key: str,
         *,
         kind: str = "keyDown",
-        text: Optional[str] = None,
+        text: str | None = None,
     ) -> None:
         """
         Dispatch a key event. *key* is a DOM key value (e.g. 'Enter', 'a').
@@ -1257,10 +1258,10 @@ _CLICKABLE_SEL = 'a,button,input,select,textarea,[role="button"],[onclick],summa
 
 
 def _build_finder_js(
-    selector: Optional[str],
-    text: Optional[str],
+    selector: str | None,
+    text: str | None,
     *,
-    scroll_into_view_nth: Optional[int] = None,
+    scroll_into_view_nth: int | None = None,
     detail: bool = False,
 ) -> str:
     """

@@ -23,7 +23,7 @@ free; see the design conversation for why.
 from __future__ import annotations
 
 import dataclasses
-from typing import Optional, Protocol
+from typing import Protocol
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -44,11 +44,11 @@ class NativeHandle:
     subsystem: str  # "wayland" | "x11" | "windows" | "unknown"
     window_title: str
     wm_class: str
-    wayland_display: Optional[int] = None
-    wayland_surface: Optional[int] = None
-    x11_display: Optional[int] = None
-    x11_window: Optional[int] = None
-    win32_hwnd: Optional[int] = None
+    wayland_display: int | None = None
+    wayland_surface: int | None = None
+    x11_display: int | None = None
+    x11_window: int | None = None
+    win32_hwnd: int | None = None
 
 
 class PlacementBackend(Protocol):
@@ -99,7 +99,7 @@ class PlacementBackend(Protocol):
         """True if set_position() will have a real effect right now."""
         ...
 
-    def actual_position(self) -> Optional[tuple[int, int]]:
+    def actual_position(self) -> tuple[int, int] | None:
         """Where the window really is, in global desktop coordinates.
 
         Same coordinate space `set_position()` takes, so the two are

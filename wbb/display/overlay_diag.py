@@ -14,7 +14,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +23,7 @@ class OverlayIssue:
     remedy: str
 
 
-def _kwinrc_value(section: str, key: str) -> Optional[str]:
+def _kwinrc_value(section: str, key: str) -> str | None:
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     path = Path(base) / "kwinrc"
     try:

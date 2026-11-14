@@ -17,7 +17,6 @@ import os
 from contextlib import suppress
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
-from typing import Optional
 
 log = logging.getLogger(__name__)
 
@@ -89,7 +88,7 @@ def _open_segment(
     if on_conflict == "attach":
         existing = SharedMemory(name=name, create=False)
         if existing.size >= size:
-            resource_tracker.unregister(existing._name, "shared_memory")
+            resource_tracker.unregister(existing._name, "shared_memory")  # type: ignore[attr-defined]
             return existing
         existing.close()
         log.warning(
@@ -165,14 +164,14 @@ class ShmSegment:
     ) -> None:
         self._name = name
         self._shm = _open_segment(name, size, attach=attach, on_conflict=on_conflict)
-        self._buf: Optional[memoryview] = self._shm.buf
+        self._buf: memoryview | None = self._shm.buf
         self._closed = False
 
         if attach:
             # Opt this process's tracker out of unlink duty for a segment
             # it merely attached to — see class docstring "Resource-
             # tracker note" above for why this is necessary.
-            resource_tracker.unregister(self._shm._name, "shared_memory")
+            resource_tracker.unregister(self._shm._name, "shared_memory")  # type: ignore[attr-defined]
 
     @property
     def buf(self) -> memoryview:

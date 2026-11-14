@@ -88,7 +88,7 @@ class _LutFilter:
         out[..., 3] = t[f[..., 3], 3]
         return out
 
-    def then(self, other: "_LutFilter") -> "_LutFilter":
+    def then(self, other: _LutFilter) -> _LutFilter:
         """Return a single LUT equivalent to applying self then other."""
         # other applied after self: for each channel, compose the maps.
         # other._table[self._table] gathers self's outputs through
@@ -128,7 +128,7 @@ def scale(width: int, height: int) -> Filter:
     """Resize to *(width, height)* using Pillow's LANCZOS filter."""
 
     def _scale(frame: np.ndarray) -> np.ndarray:
-        from PIL import Image  # noqa: PLC0415
+        from PIL import Image
 
         img = Image.fromarray(frame, mode="RGBA")
         img = img.resize((width, height), Image.LANCZOS)  # type: ignore[attr-defined]
@@ -243,7 +243,7 @@ def blur(radius: int = 2) -> Filter:
 
     def _blur(frame: np.ndarray) -> np.ndarray:
         try:
-            from scipy.ndimage import uniform_filter  # noqa: PLC0415
+            from scipy.ndimage import uniform_filter
 
             out = np.asarray(frame.copy())
             size = radius * 2 + 1
@@ -327,14 +327,3 @@ def identity() -> Filter:
 # visible effect on a window created with DisplayClient(alpha=True);
 # see that module's docstring.
 # ---------------------------------------------------------------------
-from wbb.filters_alpha import (  # noqa: E402
-    alpha_color_key,
-    alpha_ellipse,
-    alpha_gradient,
-    alpha_mask,
-    alpha_rect,
-    alpha_regions,
-    alpha_rounded_rect,
-    opacity,
-    premultiply,
-)

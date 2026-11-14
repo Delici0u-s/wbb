@@ -13,21 +13,20 @@ Optional-dependency note
 ------------------------
 `DisplayClient` and everything else under `wbb.display` need PySDL2,
 which is an *optional* extra (`pip install 'wbb[display]'`). They are
-therefore resolved lazily via PEP 562 `__getattr__`: importing `wbb`,
-using `BrowserBridge`/`FrameBuffer`/`filters`, and running
-`python -m wbb screenshot` all work with the base install. Touching
-`wbb.DisplayClient` without PySDL2 raises ImportError at that point,
+therefore resolved lazily via PEP 562 `__getattr__`: importing `wbb`
+and using `BrowserBridge`/`FrameBuffer`/`filters` work with the base
+install. Touching `wbb.DisplayClient` without PySDL2 raises ImportError at that point,
 naming the extra — instead of `import wbb` failing outright, which is
 what happened before.
 """
 
 from typing import TYPE_CHECKING, Any
 
+from wbb import filters
 from wbb.browser import BrowserBridge
 from wbb.buffer import FrameBuffer
 from wbb.frame import Frame
 from wbb.pool import BrowserPool
-from wbb import filters
 
 if TYPE_CHECKING:  # for type checkers only; no runtime import
     from wbb.display import (
@@ -67,16 +66,16 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "BrowserBridge",
-    "FrameBuffer",
-    "Frame",
-    "DisplayClient",
-    "filters",
-    "BrowserPool",
     "Anchor",
+    "BrowserBridge",
+    "BrowserPool",
+    "DisplayClient",
+    "Frame",
+    "FrameBuffer",
     "WindowType",
-    "diagnose_overlay",
     "centered_position",
+    "diagnose_overlay",
+    "filters",
     "preinit_alpha",
 ]
 

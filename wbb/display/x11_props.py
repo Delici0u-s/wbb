@@ -14,14 +14,15 @@ hot path.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import Iterator, Optional, Sequence
+from typing import Any
 
 log = logging.getLogger(__name__)
 
 
 @contextmanager
-def x11_connection(display_name: Optional[str] = None) -> Iterator[Optional[object]]:
+def x11_connection(display_name: str | None = None) -> Iterator[Any]:
     """Yield a python-xlib Display, or None if one cannot be opened.
 
     `display_name` overrides $DISPLAY. That parameter exists for nested
@@ -29,7 +30,7 @@ def x11_connection(display_name: Optional[str] = None) -> Iterator[Optional[obje
     XWayland/X11 case.
     """
     try:
-        from Xlib import display as xdisplay  # noqa: PLC0415
+        from Xlib import display as xdisplay
     except ImportError:
         log.debug("x11_props: python-xlib not installed")
         yield None
@@ -57,7 +58,7 @@ def set_atom_list_property(
     prop_name: str,
     atom_names: Sequence[str],
     *,
-    display_name: Optional[str] = None,
+    display_name: str | None = None,
 ) -> bool:
     """Replace `prop_name` on `window_id` with a 32-bit ATOM list.
 
@@ -70,7 +71,7 @@ def set_atom_list_property(
         if disp is None:
             return False
         try:
-            from Xlib import Xatom  # noqa: PLC0415
+            from Xlib import Xatom
 
             win = disp.create_resource_object("window", window_id)
             prop = disp.intern_atom(prop_name)
@@ -88,14 +89,14 @@ def set_cardinal_property(
     prop_name: str,
     values: Sequence[int],
     *,
-    display_name: Optional[str] = None,
+    display_name: str | None = None,
 ) -> bool:
     """Replace `prop_name` on `window_id` with a 32-bit CARDINAL list."""
     with x11_connection(display_name) as disp:
         if disp is None:
             return False
         try:
-            from Xlib import Xatom  # noqa: PLC0415
+            from Xlib import Xatom
 
             win = disp.create_resource_object("window", window_id)
             prop = disp.intern_atom(prop_name)
@@ -107,7 +108,7 @@ def set_cardinal_property(
             return False
 
 
-def window_depth(window_id: int, *, display_name: Optional[str] = None) -> Optional[int]:
+def window_depth(window_id: int, *, display_name: str | None = None) -> int | None:
     """Bit depth of an existing X window, or None if it cannot be read.
 
     Used by alpha.py to *verify* that the window really got a 32-bit

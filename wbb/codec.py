@@ -22,18 +22,17 @@ from __future__ import annotations
 
 import base64
 import io
-from typing import Optional
 
 import numpy as np
 from PIL import Image
 
 try:  # optional fast JPEG path
-    from turbojpeg import TJPF_RGBA, TurboJPEG  # noqa: PLC0415
+    from turbojpeg import TJPF_RGBA, TurboJPEG
 
-    _turbo: Optional["TurboJPEG"] = TurboJPEG()
+    _turbo: TurboJPEG | None = TurboJPEG()
 except Exception:  # ImportError, or libturbojpeg.so missing at runtime
     _turbo = None
-    TJPF_RGBA = None  # type: ignore[assignment]
+    TJPF_RGBA = None
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -42,7 +41,7 @@ def turbojpeg_available() -> bool:
     return _turbo is not None
 
 
-def _to_rgba_array(img: "Image.Image") -> np.ndarray:
+def _to_rgba_array(img: Image.Image) -> np.ndarray:
     # `.convert("RGBA")` copies even when the image is already RGBA;
     # skipping that saves one full-frame allocation per frame on the
     # PNG path, which is the path that can least afford it.
@@ -61,13 +60,13 @@ def decode_frame(data_b64: str, width: int, height: int) -> np.ndarray:
     raw = base64.b64decode(data_b64)
 
     if raw[:8] == _PNG_MAGIC:
-        img = Image.open(io.BytesIO(raw))
+        img: Image.Image = Image.open(io.BytesIO(raw))
         if img.size != (width, height):
             img = img.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
         return _to_rgba_array(img)
 
     if _turbo is not None:
-        rgba = _turbo.decode(raw, pixel_format=TJPF_RGBA)
+        rgba: np.ndarray = _turbo.decode(raw, pixel_format=TJPF_RGBA)
         if rgba.shape[:2] == (height, width):
             return rgba
         return np.asarray(

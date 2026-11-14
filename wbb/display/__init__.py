@@ -62,16 +62,16 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "DisplayClient",
-    "WindowPosition",
+    "Anchor",
     "DisplayBounds",
-    "list_displays",
+    "DisplayClient",
+    "OverlayIssue",
+    "WindowPosition",
+    "WindowType",
+    "anchored_origin",
     "centered_position",
+    "diagnose_overlay",
+    "list_displays",
     "preinit_alpha",
     "video_driver",
-    "Anchor",
-    "anchored_origin",
-    "WindowType",
-    "OverlayIssue",
-    "diagnose_overlay",
 ]

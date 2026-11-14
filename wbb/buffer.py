@@ -30,14 +30,14 @@ import logging
 import struct
 import threading
 import time
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import AsyncIterator, Optional
 
 import numpy as np
 
-from wbb.frame import Frame
 from wbb._shm import ShmSegment, unlink_if_exists  # thin OS-agnostic wrapper (see _shm.py)
+from wbb.frame import Frame
 
 log = logging.getLogger(__name__)
 
@@ -147,7 +147,7 @@ class FrameBuffer:
         # same buffer, as in example 06) can park concurrently without
         # serialising behind one wait thread. Threads are idle-blocked,
         # not burning CPU, so this is cheap. Closed in close().
-        self._wait_executor: Optional[ThreadPoolExecutor] = None
+        self._wait_executor: ThreadPoolExecutor | None = None
         self._wait_executor_lock = threading.Lock()
         self._closed = False
 
@@ -213,7 +213,7 @@ class FrameBuffer:
         view.flags.writeable = False
         return Frame(data=view, width=self.width, height=self.height, frame_id=fid, timestamp=ts)
 
-    def copy_latest(self, out: Optional[np.ndarray] = None) -> Optional[Frame]:
+    def copy_latest(self, out: np.ndarray | None = None) -> Frame | None:
         """Copy the latest frame out of shared memory, detached and stable.
 
         Why this exists
@@ -433,7 +433,7 @@ class FrameBuffer:
             with suppress(Exception):
                 seg.unlink()
 
-    def __enter__(self) -> "FrameBuffer":
+    def __enter__(self) -> FrameBuffer:  # noqa: PYI034 (no typing.Self on 3.10)
         return self
 
     def __exit__(self, *_: object) -> None:

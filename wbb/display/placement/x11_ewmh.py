@@ -21,7 +21,7 @@ Requires ``python-xlib``.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any
 
 from ._base import NativeHandle
 
@@ -55,8 +55,8 @@ class X11Placement:
     _METHODS = ("ewmh", "move", "configure")
 
     def __init__(self) -> None:
-        self._disp = None
-        self._window = None
+        self._disp: Any = None  # Xlib.display.Display (untyped)
+        self._window: Any = None  # Xlib window resource (untyped)
         self._active = False
         self._method_index = 0
 
@@ -66,7 +66,7 @@ class X11Placement:
             return False
 
         try:
-            from Xlib import display as xdisplay  # noqa: PLC0415
+            from Xlib import display as xdisplay
         except ImportError:
             log.debug("x11-ewmh backend: python-xlib not installed; skipping")
             return False
@@ -86,8 +86,8 @@ class X11Placement:
     def set_above(self, above: bool) -> None:
         if not self._active or self._disp is None or self._window is None:
             return
-        from Xlib import X  # noqa: PLC0415
-        from Xlib.protocol import event as xevent  # noqa: PLC0415
+        from Xlib import X
+        from Xlib.protocol import event as xevent
 
         root = self._disp.screen().root
         net_wm_state = self._disp.intern_atom("_NET_WM_STATE")
@@ -171,8 +171,8 @@ class X11Placement:
           x,y,w,h present  = 0xF00                -> bits 8..11
           source           = pager/taskbar (0b10) -> bits 12..15
         """
-        from Xlib import X  # noqa: PLC0415
-        from Xlib.protocol import event as xevent  # noqa: PLC0415
+        from Xlib import X
+        from Xlib.protocol import event as xevent
 
         STATIC_GRAVITY = 10
         flags = STATIC_GRAVITY | (0x1 << 8) | (0x1 << 9) | (0x1 << 10) | (0x1 << 11)
@@ -190,7 +190,7 @@ class X11Placement:
         self._disp.flush()
 
     def _send_configure(
-        self, x: int, y: int, width: "int | None", height: "int | None"
+        self, x: int, y: int, width: int | None, height: int | None
     ) -> None:
         """ConfigureRequest via `XConfigureWindow` on the client window.
 
@@ -219,7 +219,7 @@ class X11Placement:
     def supports_position(self) -> bool:
         return self._active
 
-    def actual_position(self) -> Optional[tuple[int, int]]:
+    def actual_position(self) -> tuple[int, int] | None:
         """The client window's top-left in root coordinates.
 
         Walks the window up its parent chain summing each level's
@@ -298,7 +298,7 @@ class X11Placement:
             )
             return False
 
-        from Xlib.ext import shape  # noqa: PLC0415 — only for the SO/SK enums, not for registration
+        from Xlib.ext import shape
 
         try:
             if enabled:

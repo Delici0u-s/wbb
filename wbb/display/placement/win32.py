@@ -31,7 +31,6 @@ from __future__ import annotations
 import ctypes
 import logging
 from ctypes import wintypes
-from typing import Optional
 
 from .. import _win32
 from ._base import NativeHandle
@@ -43,7 +42,7 @@ class Win32Placement:
     name = "win32"
 
     def __init__(self) -> None:
-        self._hwnd: Optional[int] = None
+        self._hwnd: int | None = None
         self._active = False
         #: True when set_click_through added WS_EX_LAYERED itself, so
         #: disabling it removes only what this backend added.
@@ -111,7 +110,7 @@ class Win32Placement:
     def supports_position(self) -> bool:
         return self._active
 
-    def actual_position(self) -> Optional[tuple[int, int]]:
+    def actual_position(self) -> tuple[int, int] | None:
         if not self._active:
             return None
         origin = wintypes.POINT(0, 0)

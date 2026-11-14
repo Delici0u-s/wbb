@@ -63,7 +63,10 @@ def select_backend(handle: NativeHandle, *, wm_class: str) -> PlacementBackend:
 
     forced = _forced()
     if forced:
-        chosen = {"x11": [x11], "kwin": [kwin], "win32": [win32], "none": []}.get(forced)
+        options: dict[str, list[PlacementBackend]] = {
+            "x11": [x11], "kwin": [kwin], "win32": [win32], "none": [],
+        }
+        chosen = options.get(forced)
         if chosen is None:
             log.warning(
                 "WBB_PLACEMENT=%r is not one of x11/kwin/win32/none; ignoring it.", forced
@@ -85,7 +88,7 @@ def select_backend(handle: NativeHandle, *, wm_class: str) -> PlacementBackend:
 
 
 def _first_activating(
-    chain: "list[PlacementBackend]", handle: NativeHandle
+    chain: list[PlacementBackend], handle: NativeHandle
 ) -> PlacementBackend:
     for backend in chain:
         try:

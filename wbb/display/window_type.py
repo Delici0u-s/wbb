@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import logging
 from enum import Enum
-from typing import Optional
 
 from .x11_props import set_atom_list_property, set_cardinal_property
 
@@ -88,7 +87,7 @@ def apply_window_type(
     handle: object,
     window_type: WindowType,
     *,
-    display_name: Optional[str] = None,
+    display_name: str | None = None,
 ) -> bool:
     """Write `_NET_WM_WINDOW_TYPE` for `handle`. Never raises.
 
@@ -125,7 +124,7 @@ def apply_gamescope_overlay(
     handle: object,
     enabled: bool = True,
     *,
-    display_name: Optional[str] = None,
+    display_name: str | None = None,
 ) -> bool:
     """Set `GAMESCOPE_EXTERNAL_OVERLAY` on the window. Never raises.
 

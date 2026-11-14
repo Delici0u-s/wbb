@@ -43,7 +43,7 @@ import ctypes
 import logging
 import sys
 from ctypes import wintypes
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -210,7 +210,7 @@ class _Api:
         self.GdiFlush.restype = wintypes.BOOL
 
 
-_API: Optional[_Api] = None
+_API: _Api | None = None
 
 
 def api() -> _Api:
@@ -291,7 +291,7 @@ class LayeredPresenter:
         self._memdc: Any = None
         self._bitmap: Any = None
         self._old_bitmap: Any = None
-        self._pixels: Optional[np.ndarray] = None  # (cap_h, cap_w, 4) uint8 view of the DIB
+        self._pixels: np.ndarray | None = None  # (cap_h, cap_w, 4) uint8 view of the DIB
         self._capacity = (0, 0)
         self._size = (0, 0)
         self._blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)

@@ -87,16 +87,17 @@ import dataclasses
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any, cast
 
 import numpy as np
 
 from .. import _compat
 from .. import filters_alpha as _filters_alpha
-from .geometry import Anchor, anchored_origin
-from .placement import select_backend
-from .window_type import WindowType
+from ..frame import Frame
 from ._window import SDLWindow, list_displays, preinit_alpha
+from .geometry import Anchor, anchored_origin
+from .placement import PlacementBackend, select_backend
+from .window_type import WindowType
 
 log = logging.getLogger(__name__)
 
@@ -221,13 +222,13 @@ class DisplayClient:
         *,
         title: str = "wbb",
         wm_class: str = "wbb-display",
-        filters: Optional[list[Filter]] = None,
-        on_mouse_event: Optional[MouseCallback] = None,
-        on_key_event: Optional[KeyCallback] = None,
-        on_scroll_event: Optional[ScrollCallback] = None,
-        window_size: Optional[tuple[int, int]] = None,
-        position: Optional[tuple[int, int]] = None,
-        monitor: Optional[int] = None,
+        filters: list[Filter] | None = None,
+        on_mouse_event: MouseCallback | None = None,
+        on_key_event: KeyCallback | None = None,
+        on_scroll_event: ScrollCallback | None = None,
+        window_size: tuple[int, int] | None = None,
+        position: tuple[int, int] | None = None,
+        monitor: int | None = None,
         always_on_top: bool = False,
         borderless: bool = False,
         click_through: bool = False,
@@ -238,7 +239,7 @@ class DisplayClient:
         gamescope_overlay: bool = False,
         anchor: Anchor = Anchor.TOP_LEFT,
         idle_repaint_interval: float = 0.25,
-        x11_display_name: Optional[str] = None,
+        x11_display_name: str | None = None,
         debug_frames: bool = False,
         close_on_window_close: bool = False,
         premultiply: bool = True,
@@ -268,7 +269,7 @@ class DisplayClient:
         # None => position is global virtual-desktop coordinates (default
         # when a position IS given); an int => position is local to that
         # monitor's origin. See _resolve_global_position for the two modes.
-        self._monitor_index: Optional[int] = monitor
+        self._monitor_index: int | None = monitor
         self._always_on_top = always_on_top
         self._borderless = borderless
         self._click_through_requested = click_through
@@ -285,7 +286,7 @@ class DisplayClient:
         self._debug_pushes = 0
         self._close_on_window_close = close_on_window_close
         self._premultiply = premultiply
-        self._pm_scratch: Optional[np.ndarray] = None
+        self._pm_scratch: np.ndarray | None = None
         self._x11_display_name = x11_display_name
 
         # The window's *current* size, kept up to date as push_frame
@@ -298,12 +299,12 @@ class DisplayClient:
         self._refilter_pending: bool = False
         self._last_frame: Any = None
         # Reusable landing pad for copy_latest(); see _stable_frame().
-        self._scratch: Optional[np.ndarray] = None
+        self._scratch: np.ndarray | None = None
 
-        self._win: Optional[SDLWindow] = None
-        self._placement = None
+        self._win: SDLWindow | None = None
+        self._placement: PlacementBackend | None = None
         self._stop_requested = False
-        self._caller_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._caller_loop: asyncio.AbstractEventLoop | None = None
 
         # See module docstring point 4 / _PLACEMENT_SETTLE_SECONDS. The
         # deadline is armed when run_async()'s loop starts (and re-armed
@@ -346,7 +347,7 @@ class DisplayClient:
         # negotiate from than moving it afterwards. The placement
         # backend still re-asserts the position during the settle window
         # below, because a WM may reposition on map regardless.
-        init_pos: Optional[tuple[int, int]] = None
+        init_pos: tuple[int, int] | None = None
         if self._position_requested:
             if self._alpha and self._monitor_index is not None:
                 # Monitor-local resolution calls list_displays(), which
@@ -558,7 +559,7 @@ class DisplayClient:
             resized,
         )
 
-    def _stable_frame(self, frame: Any) -> np.ndarray:
+    def _stable_frame(self, frame: Frame) -> np.ndarray:
         """Frame pixels that will not change under us while filters run.
 
         `frame.data` is a live view into shared memory, and the writer
@@ -578,7 +579,8 @@ class DisplayClient:
         if self._scratch is None or self._scratch.shape != frame.data.shape:
             self._scratch = np.empty(frame.data.shape, dtype=np.uint8)
         stable = copy_latest(self._scratch)
-        return stable.data if stable is not None else frame.data
+        data: np.ndarray = stable.data if stable is not None else frame.data
+        return data
 
     async def _run_filters(self, arr: np.ndarray) -> np.ndarray:
         """
@@ -614,7 +616,7 @@ class DisplayClient:
     # Multi-monitor position resolution
     # ------------------------------------------------------------------
     def _resolve_global_position(
-        self, monitor_index: Optional[int], local: tuple[int, int]
+        self, monitor_index: int | None, local: tuple[int, int]
     ) -> tuple[int, int]:
         """
         Translate a requested position into the single global
@@ -736,7 +738,7 @@ class DisplayClient:
         self._placement_reported = True
         self._report_placement()
 
-    def _placement_matches(self) -> Optional[bool]:
+    def _placement_matches(self) -> bool | None:
         """Is the window where it was asked to be? None if unmeasurable."""
         if not self._position_requested or self._placement is None:
             return None
@@ -748,7 +750,7 @@ class DisplayClient:
         want = self._resolve_global_position(
             self._monitor_index, self._requested_local_position
         )
-        return got == want
+        return bool(got == want)
 
     def _advance_position_method(self) -> bool:
         """Ask the backend for another way to move the window.
@@ -835,7 +837,7 @@ class DisplayClient:
                 self._wm_class,
             )
 
-    def actual_position(self) -> Optional[WindowPosition]:
+    def actual_position(self) -> WindowPosition | None:
         """Where the window really is, in **global** desktop coordinates.
 
         Note the convention difference from `get_position()`, which
@@ -877,12 +879,15 @@ class DisplayClient:
                 new_h,
             )
         self._current_size = (new_w, new_h)
-        if self._position_requested and self._placement is not None:
-            if self._placement.supports_position():
-                gx, gy = self._resolve_global_position(
-                    self._monitor_index, self._requested_local_position
-                )
-                self._placement.set_position(gx, gy, new_w, new_h)
+        if (
+            self._position_requested
+            and self._placement is not None
+            and self._placement.supports_position()
+        ):
+            gx, gy = self._resolve_global_position(
+                self._monitor_index, self._requested_local_position
+            )
+            self._placement.set_position(gx, gy, new_w, new_h)
 
     # ------------------------------------------------------------------
     # Placement passthroughs
@@ -903,10 +908,10 @@ class DisplayClient:
 
     def set_position(
         self,
-        position: "tuple[int, int] | int",
-        position_y: Optional[int] = None,
+        position: tuple[int, int] | int,
+        position_y: int | None = None,
         *,
-        monitor: "Optional[int] | object" = _KEEP,
+        monitor: int | None | object = _KEEP,
     ) -> None:
         """
         Move the window. Accepts either a single ``(x, y)`` tuple or two
@@ -951,7 +956,7 @@ class DisplayClient:
         # => global mode; an int => monitor-local. None is now a real,
         # distinct value (global), which is why "keep current" needed its
         # own sentinel rather than reusing None.
-        mon = self._monitor_index if monitor is _KEEP else monitor  # type: ignore[assignment]
+        mon = self._monitor_index if monitor is _KEEP else cast("int | None", monitor)
 
         w, h = self._current_size or self._fixed_window_size or (
             self._buf.width,
@@ -959,8 +964,8 @@ class DisplayClient:
         )
         self._position_requested = True
         self._requested_local_position = pos
-        self._monitor_index = mon  # type: ignore[assignment]
-        gx, gy = self._resolve_global_position(mon, pos)  # type: ignore[arg-type]
+        self._monitor_index = mon
+        gx, gy = self._resolve_global_position(mon, pos)
         self._placement.set_position(gx, gy, w, h)
         # Re-arm the settle window: a position change requested well
         # after startup is not racing the initial map, but it costs
@@ -985,7 +990,7 @@ class DisplayClient:
         width: int,
         height: int,
         *,
-        monitor: "Optional[int] | object" = _KEEP,
+        monitor: int | None | object = _KEEP,
     ) -> None:
         """Move and resize in one call.
 
@@ -1003,16 +1008,16 @@ class DisplayClient:
         """
         if self._win is None or self._placement is None:
             return
-        mon = self._monitor_index if monitor is _KEEP else monitor  # type: ignore[assignment]
-        self._monitor_index = mon  # type: ignore[assignment]
+        mon = self._monitor_index if monitor is _KEEP else cast("int | None", monitor)
+        self._monitor_index = mon
         self._position_requested = True
         self._requested_local_position = (x, y)
         self._current_size = (width, height)
-        gx, gy = self._resolve_global_position(mon, (x, y))  # type: ignore[arg-type]
+        gx, gy = self._resolve_global_position(mon, (x, y))
         if self._placement.supports_position():
             self._placement.set_position(gx, gy, width, height)
 
-    def set_filters(self, filters: "Optional[list]") -> None:
+    def set_filters(self, filters: list[Filter] | None) -> None:
         """Replace the filter chain while the loop is running.
 
         The list is swapped atomically from the loop's point of view —
@@ -1112,7 +1117,7 @@ class DisplayClient:
     # ------------------------------------------------------------------
     # Input dispatch
     # ------------------------------------------------------------------
-    async def _dispatch_event(self, ev: dict) -> None:
+    async def _dispatch_event(self, ev: dict[str, Any]) -> None:
         kind = ev["kind"]
         if kind == "quit":
             log.info("render loop stopping: SDL_QUIT")
@@ -1128,13 +1133,12 @@ class DisplayClient:
                 if self._close_on_window_close:
                     log.info("render loop stopping: window close event")
                     self._stop_requested = True
-            elif et in ("expose", "resize"):
+            elif et in ("expose", "resize") and self._win is not None:
                 # The window's contents are undefined after an expose or
                 # a WM-driven resize. Re-present what is already in the
                 # texture instead of leaving it until the next frame,
                 # which may be a whole park away.
-                if self._win is not None:
-                    self._win.present_again()
+                self._win.present_again()
         elif kind == "mouse" and self._on_mouse is not None:
             await self._fire_callback(
                 self._on_mouse, ev["event_type"], ev["x"], ev["y"], ev["button"]

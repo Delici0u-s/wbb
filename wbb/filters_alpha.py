@@ -30,7 +30,7 @@ over several `alpha_rect` calls.
 
 from __future__ import annotations
 
-from typing import Callable, Iterable, Optional, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -38,15 +38,15 @@ Filter = Callable[[np.ndarray], np.ndarray]
 Rect = tuple[int, int, int, int]
 
 __all__ = [
-    "premultiply",
-    "opacity",
+    "alpha_color_key",
+    "alpha_ellipse",
+    "alpha_gradient",
     "alpha_mask",
     "alpha_rect",
     "alpha_regions",
     "alpha_rounded_rect",
-    "alpha_ellipse",
-    "alpha_color_key",
-    "alpha_gradient",
+    "opacity",
+    "premultiply",
 ]
 
 
@@ -75,7 +75,7 @@ def premultiply(frame: np.ndarray) -> np.ndarray:
     0 or 255 is detected and handled with a boolean write instead of a
     multiply.
     """
-    out = frame.copy()  # never mutate the caller's array
+    out: np.ndarray = frame.copy()  # never mutate the caller's array
     _premultiply_inplace(out)
     return out
 
@@ -118,18 +118,18 @@ _PM_WORKSPACE: dict[tuple[int, ...], np.ndarray] = {}
 def _to_alpha(value: float) -> int:
     """Accept 0.0-1.0 or 0-255 and return 0-255."""
     if isinstance(value, float) and 0.0 <= value <= 1.0:
-        return int(round(value * 255))
+        return round(value * 255)
     return int(np.clip(int(value), 0, 255))
 
 
 def _apply_mask(
     frame: np.ndarray,
     mask: np.ndarray,
-    inside: Optional[int],
-    outside: Optional[int],
+    inside: int | None,
+    outside: int | None,
 ) -> np.ndarray:
     """Write `inside`/`outside` into the alpha channel where `mask` is True/False."""
-    out = frame.copy()
+    out: np.ndarray = frame.copy()
     alpha = out[..., 3]
     if inside is not None and outside is not None:
         alpha[...] = np.where(mask, inside, outside)
@@ -153,7 +153,7 @@ def opacity(level: float) -> Filter:
     scale = _to_alpha(level) / 255.0
 
     def _filter(frame: np.ndarray) -> np.ndarray:
-        out = frame.copy()
+        out: np.ndarray = frame.copy()
         # uint8 * float -> float temporary of H*W, not H*W*4.
         out[..., 3] = (out[..., 3] * scale).astype(np.uint8)
         return out
@@ -165,8 +165,8 @@ def opacity(level: float) -> Filter:
 def alpha_mask(
     mask: np.ndarray,
     *,
-    inside: Optional[int] = 255,
-    outside: Optional[int] = 0,
+    inside: int | None = 255,
+    outside: int | None = 0,
 ) -> Filter:
     """Use an explicit boolean mask. True means "inside".
 
@@ -192,8 +192,8 @@ def alpha_mask(
 def alpha_regions(
     rects: Sequence[Rect],
     *,
-    inside: Optional[int] = 255,
-    outside: Optional[int] = 0,
+    inside: int | None = 255,
+    outside: int | None = 0,
 ) -> Filter:
     """Alpha for the union of several `(x, y, width, height)` rectangles.
 
@@ -232,8 +232,8 @@ def alpha_rect(
     width: int,
     height: int,
     *,
-    inside: Optional[int] = 255,
-    outside: Optional[int] = 0,
+    inside: int | None = 255,
+    outside: int | None = 0,
 ) -> Filter:
     """Alpha for a single rectangle. See `alpha_regions`."""
     return alpha_regions([(x, y, width, height)], inside=inside, outside=outside)
@@ -259,11 +259,11 @@ def _rounded_mask(h: int, w: int, rect: Rect, radius: int) -> np.ndarray:
 
 def alpha_rounded_rect(
     *,
-    rect: Optional[Rect] = None,
+    rect: Rect | None = None,
     inset: int = 0,
     radius: int = 0,
-    inside: Optional[int] = 255,
-    outside: Optional[int] = 0,
+    inside: int | None = 255,
+    outside: int | None = 0,
 ) -> Filter:
     """Alpha for a rounded rectangle.
 
@@ -293,10 +293,10 @@ def alpha_rounded_rect(
 
 def alpha_ellipse(
     *,
-    rect: Optional[Rect] = None,
+    rect: Rect | None = None,
     inset: int = 0,
-    inside: Optional[int] = 255,
-    outside: Optional[int] = 0,
+    inside: int | None = 255,
+    outside: int | None = 0,
 ) -> Filter:
     """Alpha for an ellipse inscribed in a rectangle (or in the whole frame)."""
     inside_a = None if inside is None else _to_alpha(inside)
@@ -350,7 +350,7 @@ def alpha_color_key(
     def _filter(frame: np.ndarray) -> np.ndarray:
         diff = np.abs(frame[..., :3].astype(np.int16) - key)
         hit = diff.max(axis=-1) <= tol
-        out = frame.copy()
+        out: np.ndarray = frame.copy()
         out[..., 3][hit] = alpha_v
         return out
 
@@ -384,7 +384,7 @@ def alpha_gradient(
                 line = line[::-1]
             ramp = line[:, None] if direction in ("down", "up") else line[None, :]
             cache[(h, w)] = ramp
-        out = frame.copy()
+        out: np.ndarray = frame.copy()
         out[..., 3] = np.clip(out[..., 3] * ramp, 0, 255).astype(np.uint8)
         return out
 

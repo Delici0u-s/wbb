@@ -142,7 +142,7 @@ class NoPlacement:
     def supports_position(self) -> bool:
         return False
 
-    def actual_position(self) -> "tuple[int, int] | None":
+    def actual_position(self) -> tuple[int, int] | None:
         return None
 
     def position_method(self) -> str:

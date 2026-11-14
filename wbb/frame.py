@@ -10,7 +10,6 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
@@ -50,7 +49,7 @@ class Frame:
         """Return a writable copy of the RGBA array."""
         return np.asarray(self.data.copy())
 
-    def crop(self, x: int, y: int, w: int, h: int) -> "Frame":
+    def crop(self, x: int, y: int, w: int, h: int) -> Frame:
         """
         Return a new Frame whose data is a zero-copy view of the
         sub-region ``[y:y+h, x:x+w]``.
@@ -67,7 +66,7 @@ class Frame:
             timestamp=self.timestamp,
         )
 
-    def save(self, path: str | Path, *, format: Optional[str] = None) -> None:
+    def save(self, path: str | Path, *, format: str | None = None) -> None:
         """
         Save the frame to *path*.
 
@@ -76,7 +75,7 @@ class Frame:
 
         Requires Pillow (already a hard dependency of wbb).
         """
-        from PIL import Image  # noqa: PLC0415
+        from PIL import Image
 
         img = Image.fromarray(self.data, mode="RGBA")
         img.save(str(path), format=format)

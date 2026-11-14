@@ -69,7 +69,7 @@ import logging
 import tempfile
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
 from ._base import NativeHandle
 
@@ -165,17 +165,18 @@ class KWinPlacement:
     def __init__(self, wm_class: str, *, dbus_timeout: float = 2.0) -> None:
         self._wm_class = wm_class
         self._timeout = dbus_timeout
-        self._bus = None
-        self._kwin = None
-        self._script_path: Optional[str] = None
-        self._current_script_id: Optional[int] = None
+        # pydbus objects are untyped.
+        self._bus: Any = None
+        self._kwin: Any = None
+        self._script_path: str | None = None
+        self._current_script_id: int | None = None
         self._active = False
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     def activate(self, handle: NativeHandle) -> bool:
         try:
-            import pydbus  # noqa: PLC0415
+            import pydbus
         except ImportError:
             log.debug("kwin backend: pydbus not installed; skipping")
             return False
@@ -190,11 +191,10 @@ class KWinPlacement:
         # Fixed path, created once — every subsequent call overwrites
         # its content rather than allocating a new path. See module
         # docstring point 1.
-        fd = tempfile.NamedTemporaryFile(
+        with tempfile.NamedTemporaryFile(
             mode="w", suffix=".js", prefix="wbb_kwin_script_", delete=False
-        )
-        fd.close()
-        self._script_path = fd.name
+        ) as fd:
+            self._script_path = fd.name
 
         # Initial activation just confirms loadScript()/run() work at
         # all — the window may not exist yet at this exact moment
@@ -231,7 +231,7 @@ class KWinPlacement:
     def supports_position(self) -> bool:
         return self._active
 
-    def actual_position(self) -> Optional[tuple[int, int]]:
+    def actual_position(self) -> tuple[int, int] | None:
         """Not available: always None ("unknown"), never a wrong number.
 
         The geometry is readable inside a KWin script — the geometry

@@ -35,6 +35,8 @@ Keeping the process warm and re-pointing it at a new buffer skips that.
 
 from __future__ import annotations
 
+from typing import Any
+
 from wbb import BrowserBridge, FrameBuffer
 
 
@@ -45,7 +47,7 @@ class ChromePool:
         self._idle: list[BrowserBridge] = []
         self._max_idle = max_idle
 
-    async def acquire(self, buffer: FrameBuffer, **kwargs) -> BrowserBridge:
+    async def acquire(self, buffer: FrameBuffer, **kwargs: Any) -> BrowserBridge:
         if self._idle:
             br = self._idle.pop()
 

@@ -468,15 +468,15 @@ Run the tests with `pip install -e '.[dev]'` then `pytest`. Tests marked `displa
 
 ## Maintainer notes (publishing)
 
+The version lives only in `wbb/__init__.py` (`__version__`); `pyproject.toml` reads it from there.
+
 ```bash
 pip install build twine
+pytest -q && ruff check wbb tests && mypy
 rm -rf dist/ build/ *.egg-info
-# bump version in pyproject.toml and wbb/__init__
 python -m build
-twine check --repository testpypi dist/*
-twine upload --repository testpypi dist/*
 twine check dist/*
+twine upload -r testpypi dist/*   # then install from TestPyPI into a throwaway venv and try it
 twine upload dist/*
-git tag v0.1.6
-git push origin v0.1.6
+git tag vX.Y.Z && git push origin vX.Y.Z
 ```

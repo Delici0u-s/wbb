@@ -61,11 +61,11 @@ import ctypes
 import logging
 import sys
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any
 
 import numpy as np
 import sdl2
-import sdl2.syswm as syswm
+from sdl2 import syswm
 
 from .. import _compat
 from . import _win32
@@ -153,7 +153,7 @@ def _live_windows() -> int:
     return len(_LIVE_WINDOWS)
 
 
-def preinit_alpha(display_name: Optional[str] = None) -> bool:
+def preinit_alpha(display_name: str | None = None) -> bool:
     """Force an ARGB visual for windows created later in this process.
 
     Call this before anything else touches SDL if you intend to create an
@@ -269,15 +269,15 @@ class SDLWindow:
         window_type: WindowType = WindowType.NORMAL,
         alpha: bool = False,
         gamescope_overlay: bool = False,
-        x11_display_name: Optional[str] = None,
-        position: Optional[tuple[int, int]] = None,
+        x11_display_name: str | None = None,
+        position: tuple[int, int] | None = None,
     ) -> None:
         # close() runs on a half-built window if construction fails, so
         # every resource it releases exists from the start.
         self.window = None
         self.renderer = None
-        self._layered: Optional[_win32.LayeredPresenter] = None
-        self._texture: Optional[ctypes.c_void_p] = None
+        self._layered: _win32.LayeredPresenter | None = None
+        self._texture: ctypes.c_void_p | None = None
 
         # MUST run before _ensure_sdl_init(). SDL2's X11 backend resolves
         # the screen's visual once, in X11_VideoInit — i.e. inside
@@ -408,7 +408,7 @@ class SDLWindow:
             self._tex_capacity: tuple[int, int] = (0, 0)
             #: Sub-rectangle of the texture actually in use, or None when the
             #: frame fills it exactly.
-            self._src_rect: Optional["sdl2.SDL_Rect"] = None
+            self._src_rect: sdl2.SDL_Rect | None = None
             self._mouse = MouseState()
         except BaseException:
             # Anything that raises after SDL_CreateWindow (renderer creation,
@@ -486,7 +486,7 @@ class SDLWindow:
         primary) if SDL can't determine it — same defensive default
         list_displays()'s caller (client.py) already falls back to."""
         idx = sdl2.SDL_GetWindowDisplayIndex(self.window)
-        return idx if idx >= 0 else 0
+        return max(int(idx), 0)
 
     # ------------------------------------------------------------------
     # Frame upload
@@ -544,7 +544,7 @@ class SDLWindow:
             )
 
         if not with_renderer:
-            self.renderer = None  # type: ignore[assignment]
+            self.renderer = None
             return
 
         renderer_flags = (
@@ -696,6 +696,7 @@ class SDLWindow:
                 # Padded destination rows: copy row by row honouring the
                 # texture's own pitch.
                 dst_base = pixels_ptr.value
+                assert dst_base is not None  # set by the successful lock
                 for y in range(h):
                     ctypes.memmove(
                         ctypes.c_void_p(dst_base + y * dst_pitch),
@@ -745,7 +746,7 @@ class SDLWindow:
     # ------------------------------------------------------------------
     # Input
     # ------------------------------------------------------------------
-    def poll_events(self) -> list[dict]:
+    def poll_events(self) -> list[dict[str, Any]]:
         """
         Drain all currently queued SDL events into a list of plain
         dicts. Non-blocking — returns immediately once the queue is
@@ -753,7 +754,7 @@ class SDLWindow:
         so the caller's asyncio loop (client.py) controls the actual
         poll cadence rather than this function blocking on it.
         """
-        out: list[dict] = []
+        out: list[dict[str, Any]] = []
         event = sdl2.SDL_Event()
         while sdl2.SDL_PollEvent(ctypes.byref(event)) != 0:
             decoded = self._decode_event(event)
@@ -761,7 +762,7 @@ class SDLWindow:
                 out.append(decoded)
         return out
 
-    def _decode_event(self, event: "sdl2.SDL_Event") -> Optional[dict]:
+    def _decode_event(self, event: sdl2.SDL_Event) -> dict[str, Any] | None:
         t = event.type
         if t == sdl2.SDL_QUIT:
             return {"kind": "quit"}
@@ -852,10 +853,10 @@ class SDLWindow:
             self._texture = None
         if self.renderer:
             sdl2.SDL_DestroyRenderer(self.renderer)
-            self.renderer = None  # type: ignore[assignment]
+            self.renderer = None
         if self.window:
             sdl2.SDL_DestroyWindow(self.window)
-            self.window = None  # type: ignore[assignment]
+            self.window = None
         # Otherwise a closed window still counts as live, alpha.prepare()
         # refuses to bounce SDL video, and an alpha window created after an
         # opaque one has closed keeps the 24-bit visual. discard(): close()

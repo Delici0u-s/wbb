@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wbb"
-version = "0.1.6"
+dynamic = ["version"]
 description = "Render a live website into an off-screen pixel buffer and expose it as a programmable primitive"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -64,8 +64,8 @@ dev = ["pytest", "mypy", "ruff"]
 # `sudo dnf install gtk4-layer-shell` on Fedora). The SDL DisplayClient
 # does not need it; it uses the placement backends above instead.
 
-[project.scripts]
-wbb = "wbb.__main__:main"
+[tool.setuptools.dynamic]
+version = { attr = "wbb.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -73,6 +73,12 @@ include = ["wbb*"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+# Best-effort paths (placement backends, X11 probes, alpha setup) catch
+# everything on purpose: they must degrade, never raise. See
+# placement/_base.py and display/alpha.py.
+ignore = ["BLE001", "S110"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -82,7 +88,8 @@ markers = ["display: needs an X11 display, PySDL2 and python-xlib (skipped other
 [tool.mypy]
 python_version = "3.10"
 strict = true
+files = ["wbb"]
 
 [[tool.mypy.overrides]]
-module = ["gi", "gi.*", "cairo", "scipy.*"]
+module = ["gi", "gi.*", "cairo", "scipy.*", "sdl2", "sdl2.*", "Xlib", "Xlib.*", "pydbus", "turbojpeg"]
 ignore_missing_imports = true
