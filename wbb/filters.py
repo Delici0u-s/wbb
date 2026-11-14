@@ -327,3 +327,40 @@ def identity() -> Filter:
 # visible effect on a window created with DisplayClient(alpha=True);
 # see that module's docstring.
 # ---------------------------------------------------------------------
+from wbb.filters_alpha import (
+    alpha_color_key,
+    alpha_ellipse,
+    alpha_gradient,
+    alpha_mask,
+    alpha_rect,
+    alpha_regions,
+    alpha_rounded_rect,
+    opacity,
+    premultiply,
+)
+
+# The public surface. Listing the alpha filters here is what marks their
+# import above as a re-export rather than an unused import.
+__all__ = [
+    "Filter",
+    "alpha_color_key",
+    "alpha_ellipse",
+    "alpha_gradient",
+    "alpha_mask",
+    "alpha_rect",
+    "alpha_regions",
+    "alpha_rounded_rect",
+    "blur",
+    "brightness",
+    "chain",
+    "colorize",
+    "compose",
+    "contrast",
+    "crop",
+    "flip",
+    "grayscale",
+    "identity",
+    "opacity",
+    "premultiply",
+    "scale",
+]
