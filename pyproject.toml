@@ -54,7 +54,7 @@ all = [
 
 # --- Other optionals -----------------------------------------------------
 fast-jpeg = ["PyTurboJPEG>=1.7"]
-dev = ["pytest", "pytest-asyncio", "mypy", "ruff"]
+dev = ["pytest", "mypy", "ruff"]
 
 # NOTE: gtk4-layer-shell (the old DisplayClient's layer_shell=True /
 # corner-pinned Wayland window mode) is a system library with its own
@@ -73,6 +73,11 @@ include = ["wbb*"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+markers = ["display: needs an X11 display, PySDL2 and python-xlib (skipped otherwise)"]
 
 [tool.mypy]
 python_version = "3.10"

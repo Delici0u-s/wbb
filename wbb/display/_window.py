@@ -93,8 +93,13 @@ def _ensure_sdl_init() -> None:
         # variable still overrides it. Needs SDL >= 2.24; older builds
         # ignore the unknown hint.
         sdl2.SDL_SetHint(b"SDL_WINDOWS_DPI_AWARENESS", b"permonitorv2")
+    video_was_up = bool(sdl2.SDL_WasInit(sdl2.SDL_INIT_VIDEO))
     if sdl2.SDL_Init(sdl2.SDL_INIT_VIDEO) != 0:
         raise RuntimeError(f"SDL_Init failed: {sdl2.SDL_GetError().decode(errors='replace')}")
+    if not video_was_up:
+        # Only when this call started video: if something else did, the
+        # visual it used is unknown.
+        _alpha.note_video_init()
     _SDL_INITIALIZED = True
 
 
@@ -138,8 +143,10 @@ class DisplayBounds:
 
 #: Windows created by this process and not yet closed. Only used to
 #: decide whether SDL's video subsystem can safely be bounced to pick up
-#: a forced ARGB visual (see alpha.prepare).
-_LIVE_WINDOWS: set[int] = set()
+#: a forced ARGB visual (see alpha.prepare). Holds the objects, not their
+#: id(): a window dropped without close() still owns a live SDL window,
+#: so it must keep counting, and its id() must not be reused by a new one.
+_LIVE_WINDOWS: set[SDLWindow] = set()
 
 
 def _live_windows() -> int:
@@ -265,6 +272,13 @@ class SDLWindow:
         x11_display_name: Optional[str] = None,
         position: Optional[tuple[int, int]] = None,
     ) -> None:
+        # close() runs on a half-built window if construction fails, so
+        # every resource it releases exists from the start.
+        self.window = None
+        self.renderer = None
+        self._layered: Optional[_win32.LayeredPresenter] = None
+        self._texture: Optional[ctypes.c_void_p] = None
+
         # MUST run before _ensure_sdl_init(). SDL2's X11 backend resolves
         # the screen's visual once, in X11_VideoInit — i.e. inside
         # SDL_Init(SDL_INIT_VIDEO) — not per window. A
@@ -309,7 +323,6 @@ class SDLWindow:
         # whole window rect, frame included, so a framed window would
         # lose its decorations and get mouse coordinates offset by the
         # frame. Force borderless rather than ship that.
-        self._layered: Optional[_win32.LayeredPresenter] = None
         use_layered = alpha and sys.platform == "win32" and _win32.available()
         if use_layered and not borderless:
             log.info("alpha: forcing borderless on Windows (layered windows have no frame)")
@@ -327,72 +340,84 @@ class SDLWindow:
         # runs a second time on the alpha software-renderer retry below
         # and must recreate the window at the same place.
         self._position = position
-        self._create_window_and_renderer(
-            title, width, height, flags, alpha, with_renderer=not use_layered
-        )
-
-        handle = self.native_handle()
-        self.alpha_active: bool = False
-        if use_layered:
-            self.alpha_active = self._init_layered(handle, alpha)
-            if not self.alpha_active:
-                handle = self.native_handle()
-        elif alpha:
-            verified = _alpha.verify(handle, display_name=x11_display_name)
-            # None => not determinable (native Wayland, or no python-xlib).
-            # On Wayland the surface is ARGB anyway, so None is optimistic
-            # rather than pessimistic; False is a hard "the window is 24-bit".
-            self.alpha_active = verified is not False
-
-            if not self.alpha_active:
-                # The accelerated renderer forces SDL_WINDOW_OPENGL, and
-                # X11_GL_GetVisual then picks its own GLX visual, which
-                # can override the one we forced. The software renderer
-                # composites through the window's own visual instead, so
-                # retry once with it before giving up. One extra window
-                # creation at startup; nothing per frame.
-                log.info(
-                    "alpha: window is not 32-bit with the accelerated "
-                    "renderer; retrying with the software renderer"
-                )
-                sdl2.SDL_DestroyRenderer(self.renderer)
-                sdl2.SDL_DestroyWindow(self.window)
-                self._create_window_and_renderer(
-                    title, width, height, flags, alpha, force_software=True
-                )
-                handle = self.native_handle()
-                self.alpha_active = (
-                    _alpha.verify(handle, display_name=x11_display_name) is not False
-                )
-
-            if not self.alpha_active:
-                log.warning(
-                    "alpha=True requested but the window is not 32-bit (%s), "
-                    "with either renderer. Frames will render opaque. Check "
-                    "that a compositor is running and that python-xlib can "
-                    "reach the display.",
-                    self._alpha_prep.describe(),
-                )
-            elif self._software_renderer:
-                log.info("alpha: active (software renderer)")
-
-        self.window_type_active: bool = False
-        if self._pre_map:
-            self.window_type_active = apply_window_type(
-                handle, window_type, display_name=x11_display_name
+        try:
+            self._create_window_and_renderer(
+                title, width, height, flags, alpha, with_renderer=not use_layered
             )
-            if gamescope_overlay:
-                apply_gamescope_overlay(handle, True, display_name=x11_display_name)
-            sdl2.SDL_ShowWindow(self.window)
 
-        self._texture: Optional[ctypes.c_void_p] = None
-        self._tex_size: tuple[int, int] = (0, 0)
-        self._tex_capacity: tuple[int, int] = (0, 0)
-        #: Sub-rectangle of the texture actually in use, or None when the
-        #: frame fills it exactly.
-        self._src_rect: Optional["sdl2.SDL_Rect"] = None
-        self._mouse = MouseState()
-        _LIVE_WINDOWS.add(id(self))
+            handle = self.native_handle()
+            self.alpha_active: bool = False
+            if use_layered:
+                self.alpha_active = self._init_layered(handle, alpha)
+                if not self.alpha_active:
+                    handle = self.native_handle()
+            elif alpha:
+                verified = _alpha.verify(handle, display_name=x11_display_name)
+                # None => not determinable (native Wayland, or no python-xlib).
+                # On Wayland the surface is ARGB anyway, so None is optimistic
+                # rather than pessimistic; False is a hard "the window is 24-bit".
+                self.alpha_active = verified is not False
+
+                if not self.alpha_active:
+                    # The accelerated renderer forces SDL_WINDOW_OPENGL, and
+                    # X11_GL_GetVisual then picks its own GLX visual, which
+                    # can override the one we forced. The software renderer
+                    # composites through the window's own visual instead, so
+                    # retry once with it before giving up. One extra window
+                    # creation at startup; nothing per frame.
+                    log.info(
+                        "alpha: window is not 32-bit with the accelerated "
+                        "renderer; retrying with the software renderer"
+                    )
+                    sdl2.SDL_DestroyRenderer(self.renderer)
+                    sdl2.SDL_DestroyWindow(self.window)
+                    # Cleared so the failure path's close() cannot destroy
+                    # them a second time if the recreation below raises.
+                    self.renderer = None
+                    self.window = None
+                    self._create_window_and_renderer(
+                        title, width, height, flags, alpha, force_software=True
+                    )
+                    handle = self.native_handle()
+                    self.alpha_active = (
+                        _alpha.verify(handle, display_name=x11_display_name) is not False
+                    )
+
+                if not self.alpha_active:
+                    log.warning(
+                        "alpha=True requested but the window is not 32-bit (%s), "
+                        "with either renderer. Frames will render opaque. Check "
+                        "that a compositor is running and that python-xlib can "
+                        "reach the display.",
+                        self._alpha_prep.describe(),
+                    )
+                elif self._software_renderer:
+                    log.info("alpha: active (software renderer)")
+
+            self.window_type_active: bool = False
+            if self._pre_map:
+                self.window_type_active = apply_window_type(
+                    handle, window_type, display_name=x11_display_name
+                )
+                if gamescope_overlay:
+                    apply_gamescope_overlay(handle, True, display_name=x11_display_name)
+                sdl2.SDL_ShowWindow(self.window)
+
+            self._texture = None
+            self._tex_size: tuple[int, int] = (0, 0)
+            self._tex_capacity: tuple[int, int] = (0, 0)
+            #: Sub-rectangle of the texture actually in use, or None when the
+            #: frame fills it exactly.
+            self._src_rect: Optional["sdl2.SDL_Rect"] = None
+            self._mouse = MouseState()
+        except BaseException:
+            # Anything that raises after SDL_CreateWindow (renderer creation,
+            # the alpha retry) would otherwise leak a live SDL window that
+            # _LIVE_WINDOWS never saw, and a later alpha.prepare() would
+            # restart SDL video underneath it.
+            self.close()
+            raise
+        _LIVE_WINDOWS.add(self)
 
     def _init_layered(self, handle: NativeHandle, alpha: bool) -> bool:
         """Attach a LayeredPresenter; on failure, fall back to an opaque
@@ -484,8 +509,6 @@ class SDLWindow:
         window would fight UpdateLayeredWindow.
         """
         self._software_renderer = force_software
-        if force_software:
-            sdl2.SDL_SetHint(b"SDL_RENDER_DRIVER", b"software")
 
         # A real position here, rather than SDL_WINDOWPOS_UNDEFINED, is
         # what stops the window manager applying its own placement
@@ -529,7 +552,21 @@ class SDLWindow:
             if force_software
             else sdl2.SDL_RENDERER_ACCELERATED | sdl2.SDL_RENDERER_PRESENTVSYNC
         )
-        self.renderer = sdl2.SDL_CreateRenderer(self.window, -1, renderer_flags)
+        if force_software:
+            # SDL_RENDER_DRIVER is process-global and read on every
+            # SDL_CreateRenderer, so it is set for this one call only.
+            # Left set, every later window in the process, alpha or not,
+            # silently got the software renderer.
+            prev = sdl2.SDL_GetHint(b"SDL_RENDER_DRIVER")
+            sdl2.SDL_SetHint(b"SDL_RENDER_DRIVER", b"software")
+            try:
+                self.renderer = sdl2.SDL_CreateRenderer(self.window, -1, renderer_flags)
+            finally:
+                # An empty value is SDL's "no preference"; a value that came
+                # from the environment is put back as it was.
+                sdl2.SDL_SetHint(b"SDL_RENDER_DRIVER", prev or b"")
+        else:
+            self.renderer = sdl2.SDL_CreateRenderer(self.window, -1, renderer_flags)
         if not self.renderer:
             # Accelerated+vsync isn't available everywhere (e.g. some
             # software/VM GL drivers) — fall back to whatever SDL can
@@ -819,3 +856,8 @@ class SDLWindow:
         if self.window:
             sdl2.SDL_DestroyWindow(self.window)
             self.window = None  # type: ignore[assignment]
+        # Otherwise a closed window still counts as live, alpha.prepare()
+        # refuses to bounce SDL video, and an alpha window created after an
+        # opaque one has closed keeps the 24-bit visual. discard(): close()
+        # may run more than once.
+        _LIVE_WINDOWS.discard(self)

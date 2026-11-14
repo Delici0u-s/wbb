@@ -462,6 +462,8 @@ MIT. See `LICENSE`.
 
 Issues and pull requests welcome. For non-trivial changes, open an issue first to discuss the approach.
 
+Run the tests with `pip install -e '.[dev]'` then `pytest`. Tests marked `display` need an X11 display, PySDL2 and python-xlib, and skip themselves otherwise.
+
 ## Maintainer notes (publishing)
 
 ```bash

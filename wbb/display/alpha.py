@@ -39,6 +39,20 @@ log = logging.getLogger(__name__)
 #: does not import Xlib just to read one integer.
 _TRUE_COLOR = 4
 
+#: The environment variable SDL2's X11 backend reads the forced visual from.
+_VISUAL_ENV = "SDL_VIDEO_X11_VISUALID"
+
+#: Value of _VISUAL_ENV when wbb last started SDL video, i.e. the visual
+#: every window created since then gets. None: unknown (video not started
+#: by wbb) or started without a forced visual.
+_video_init_visual: Optional[str] = None
+
+
+def note_video_init() -> None:
+    """Record the forced visual in effect; call right after wbb starts SDL video."""
+    global _video_init_visual
+    _video_init_visual = os.environ.get(_VISUAL_ENV)
+
 
 @dataclass(frozen=True, slots=True)
 class AlphaPreparation:
@@ -121,8 +135,8 @@ def prepare(
         # the environment variable, which os.environ writes through to
         # putenv() so the C-level getenv() sees it. The SetHint call
         # stays for SDL builds that do read it as a hint.
-        os.environ["SDL_VIDEO_X11_VISUALID"] = value
-        sdl2.SDL_SetHint(b"SDL_VIDEO_X11_VISUALID", value.encode())
+        os.environ[_VISUAL_ENV] = value
+        sdl2.SDL_SetHint(_VISUAL_ENV.encode(), value.encode())
         # 0x-prefixed parses identically under strtol base 0 and base 16,
         # so this is safe whichever SDL uses.
     else:
@@ -132,13 +146,21 @@ def prepare(
         )
 
     if already_up and vid is not None:
-        if live_windows == 0:
+        if _video_init_visual == value:
+            # Video already started with this visual (an earlier alpha
+            # window or preinit_alpha()), and SDL reuses it for every
+            # window, so there is nothing to apply, whether or not other
+            # windows are open.
+            log.debug("alpha: visual %s already in effect", value)
+        elif live_windows == 0:
             log.debug(
                 "alpha: SDL video was already initialised; restarting the video "
                 "subsystem so the forced visual is picked up"
             )
             sdl2.SDL_QuitSubSystem(sdl2.SDL_INIT_VIDEO)
-            if sdl2.SDL_InitSubSystem(sdl2.SDL_INIT_VIDEO) != 0:
+            if sdl2.SDL_InitSubSystem(sdl2.SDL_INIT_VIDEO) == 0:
+                note_video_init()
+            else:
                 log.warning(
                     "alpha: could not restart SDL video (%s); the window will "
                     "be opaque",
