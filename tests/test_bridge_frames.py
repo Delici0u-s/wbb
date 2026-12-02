@@ -97,20 +97,29 @@ def test_decode_error_still_acks(monkeypatch, buf) -> None:
     assert buf.read().frame_id == 0
 
 
+#: How early asyncio may run a timer (its loop clock resolution, generously).
+_TIMER_EARLY = 0.005
+
+
 @pytest.mark.parametrize("frames", [2, 5])
 def test_acks_respect_fps_cap_when_frames_finish_together(buf, frames) -> None:
     fps = 20
     br = BrowserBridge(buf, width=W, height=H, screencast_max_fps=fps)
     acks = _record_acks(br)
 
+    start = 0.0
+
     async def main() -> None:
+        nonlocal start
+        start = time.monotonic()
         await asyncio.gather(*(br._paced_ack(i) for i in range(frames)))
 
     asyncio.run(main())
-    times = sorted(t for _, t in acks)
-    gaps = np.diff(times)
-    # Timer slack can only make a gap longer, never shorter, than asked.
-    assert (gaps >= (1 / fps) * 0.9).all(), gaps
+    # Ack k is due k intervals after the start. Timer slack can delay any
+    # one ack (so a single gap may be short after a late one), but none may
+    # come early; asyncio allows a timer up to its clock resolution early.
+    early = np.array(sorted(t for _, t in acks)) - start - np.arange(frames) / fps
+    assert (early >= -_TIMER_EARLY).all(), early
 
 
 def test_no_cap_acks_immediately(buf) -> None:

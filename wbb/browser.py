@@ -201,10 +201,9 @@ _GPU_ARGS: dict[str, list[str]] = {
 }
 _GPU_ARGS_DEFAULT = ["--ignore-gpu-blocklist"]
 
-#: Keep the page running as if in the foreground. Headless Chrome can treat
-#: its page as a hidden tab (seen on macOS): timers throttled to once a
-#: second, requestAnimationFrame stopped, and so no screencast frames.
-#: The same set Puppeteer passes.
+#: Keep the page's timers running at full rate, as Puppeteer does. Headless
+#: Chrome on macOS treats its page as a hidden tab and throttles timers to
+#: once a second; `_keep_page_visible` handles the rest (animation frames).
 _FOREGROUND_ARGS = [
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
@@ -811,6 +810,7 @@ class BrowserBridge:
         await self._send("Target.setDiscoverTargets", discover=True)
         if self._backend == "chrome":
             await self._hide_headless_user_agent()
+            await self._keep_page_visible()
         if self._electron is not None:
             try:
                 await asyncio.wait_for(
@@ -835,6 +835,18 @@ class BrowserBridge:
                 )
         except Exception as exc:  # cosmetic; never worth failing a launch over
             log.debug("could not override the headless user agent: %s", exc)
+
+    async def _keep_page_visible(self) -> None:
+        """Make the page count as visible and focused.
+
+        Headless Chrome on macOS reports its page as hidden: requestAnimationFrame
+        runs once and stops, so the screencast sends nothing after the first
+        frames (seen on macOS CI). Focus emulation makes it visible on every
+        platform; Playwright does the same."""
+        try:
+            await self._send("Emulation.setFocusEmulationEnabled", enabled=True)
+        except Exception as exc:
+            log.warning("could not mark the page visible; on macOS it may not animate: %s", exc)
 
     async def _electron_args(self, use_gpu: bool) -> list[str]:
         """Fetch Electron if needed, open the frame channel, build the command line."""
