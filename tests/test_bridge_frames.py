@@ -194,7 +194,7 @@ def test_live_capture_scale(shm_name) -> None:
             br = BrowserBridge(fb, width=w, height=h, capture_scale=scale, gpu="off")
             async with br:
                 await br.navigate(_ANIMATED)
-                await asyncio.sleep(_LIVE_SECONDS)
+                await _await_frames(fb)
                 return fb.read().frame_id
 
     assert asyncio.run(main()) > 1
@@ -214,7 +214,19 @@ _ANIMATED = "data:text/html," + quote(
     "x.fillStyle='rgb('+(t*5)%255+',0,0)';x.fillRect(0,0,c.width/2,c.height/2);"
     "requestAnimationFrame(f)})()</script>"
 )
-_LIVE_SECONDS = 1.5
+#: Frames a live test waits for, and the most it waits: a cold browser on a
+#: slow CI machine can take seconds before its first frame.
+_LIVE_FRAMES = 3
+_LIVE_TIMEOUT = 20.0
+
+
+async def _await_frames(fb: FrameBuffer) -> None:
+    """Return once the buffer has had `_LIVE_FRAMES` frames, or on timeout
+    (the caller's assertion then reports what did arrive)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _LIVE_TIMEOUT
+    while fb.read().frame_id < _LIVE_FRAMES and loop.time() < deadline:
+        await fb.next_frame(timeout=deadline - loop.time())
 
 
 @pytest.mark.chrome
@@ -230,7 +242,7 @@ def test_live_screencast(shm_name, gpu) -> None:
             )
             async with br:
                 await br.navigate(_ANIMATED)
-                await asyncio.sleep(_LIVE_SECONDS)
+                await _await_frames(fb)
                 frame = fb.read()
                 fid = frame.frame_id
                 transparent_corner = int(frame.data[-1, -1, 3])
