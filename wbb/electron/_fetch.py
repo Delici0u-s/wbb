@@ -3,9 +3,8 @@ _fetch.py: download, verify and cache the Electron runtime.
 
 Electron's builds (~120 MB zipped per platform) are over PyPI's 100 MB file
 limit, so wbb fetches it on demand, the way Playwright fetches its browsers:
-`python -m wbb.electron install`, or on first use with backend="electron"
-or when no Chrome exists.
-Nothing is downloaded while Chrome is there to fall back on.
+`python -m wbb.electron install`, or on first use with backend="electron".
+The default backend="auto" downloads it only when there is no Chrome.
 
 * One pinned version (`ELECTRON_VERSION`) with its official SHA-256 per
   platform (`_SHA256`), embedded here rather than fetched next to the
