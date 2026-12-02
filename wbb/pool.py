@@ -83,10 +83,7 @@ class ChromePool:
             #   * clear event hooks,
             #   * return the page to a clean state.
             br._clear_hooks()
-            from contextlib import suppress
-
-            with suppress(Exception):
-                await br._send("Page.stopScreencast")
+            await br._pause_frames()
             await br.navigate("about:blank")
             self._idle.append(br)
         else:

@@ -95,7 +95,7 @@ from .. import _compat
 from .. import filters_alpha as _filters_alpha
 from ..frame import Frame
 from ._window import SDLWindow, list_displays, preinit_alpha
-from .geometry import Anchor, anchored_origin
+from .geometry import Anchor, anchored_origin, scaled_size
 from .placement import PlacementBackend, select_backend
 from .window_type import WindowType
 
@@ -214,6 +214,20 @@ class DisplayClient:
         see _window.py). Default 60. 0 disables the cap. See module
         docstring point 3 for why this exists — there was no cap at
         all before.
+    vsync:
+        Make each present wait for the monitor's vblank. Off by default:
+        compositors (KWin, Mutter, Windows DWM) already sync windows to
+        the screen, and the wait blocks the asyncio loop this client
+        shares with BrowserBridge (8-10 ms per frame on a 60 Hz
+        monitor). Turn it on for an X11 session without a compositor if
+        frames tear.
+    scale:
+        Window size = frame size x `scale`; the GPU stretches the frame
+        (linear filtering), so a large window costs no CPU. Pair it with
+        ``BrowserBridge(capture_scale=...)``: capture at 0.5 and show at
+        2.0 for a full-size window from a quarter of the pixels. Mouse
+        events are reported in window pixels, which with
+        ``scale = 1 / capture_scale`` are page pixels.
     """
 
     def __init__(
@@ -233,6 +247,8 @@ class DisplayClient:
         borderless: bool = False,
         click_through: bool = False,
         max_fps: float = 60.0,
+        vsync: bool = False,
+        scale: float = 1.0,
         resizable: bool = True,
         window_type: WindowType = WindowType.NORMAL,
         alpha: bool = False,
@@ -275,9 +291,13 @@ class DisplayClient:
         self._click_through_requested = click_through
         self._click_through_active = False
         self._max_fps = max_fps
+        self._vsync = vsync
+        if not scale > 0:
+            raise ValueError(f"scale must be > 0, got {scale!r}")
+        self._scale = scale
         self._min_frame_interval = (1.0 / max_fps) if max_fps > 0 else 0.0
         self._resizable = resizable
-        self._window_type = window_type
+        self._window_type = WindowType(window_type)  # also accepts the plain value, e.g. "notification"
         self._alpha = alpha
         self._gamescope_overlay = gamescope_overlay
         self._anchor = Anchor(anchor)
@@ -298,8 +318,9 @@ class DisplayClient:
         self._repaint_pending: bool = False
         self._refilter_pending: bool = False
         self._last_frame: Any = None
-        # Reusable landing pad for copy_latest(); see _stable_frame().
+        # Reusable landing pad for copy_latest(); see _stable_source().
         self._scratch: np.ndarray | None = None
+        self._frames_presented = 0
 
         self._win: SDLWindow | None = None
         self._placement: PlacementBackend | None = None
@@ -336,7 +357,9 @@ class DisplayClient:
         """
         self._caller_loop = asyncio.get_running_loop()
 
-        init_w, init_h = self._fixed_window_size or (self._buf.width, self._buf.height)
+        init_w, init_h = self._fixed_window_size or scaled_size(
+            self._buf.width, self._buf.height, self._scale
+        )
         self._current_size = (init_w, init_h)
 
         # Resolve the requested position BEFORE creating the window, so
@@ -373,6 +396,8 @@ class DisplayClient:
             gamescope_overlay=self._gamescope_overlay,
             x11_display_name=self._x11_display_name,
             position=init_pos,
+            vsync=self._vsync,
+            scale=self._scale,
         )
 
         handle = self._win.native_handle()
@@ -424,11 +449,7 @@ class DisplayClient:
                     if self._refilter_pending:
                         self._refilter_pending = False
                         self._repaint_pending = False
-                        arr = await self._run_filters(self._stable_frame(frame))
-                        new_h, new_w = int(arr.shape[0]), int(arr.shape[1])
-                        if (new_w, new_h) != self._current_size:
-                            self._on_size_change(new_w, new_h)
-                        self._win.push_frame(self._prepare_alpha(arr))
+                        await self._show(frame)
                     elif self._repaint_pending:
                         self._repaint_pending = False
                         self._win.present_again()
@@ -448,30 +469,12 @@ class DisplayClient:
                     continue
                 last_push = now
 
-                data = self._stable_frame(frame)
-                arr = await self._run_filters(data)
                 self._last_frame_id = frame.frame_id
                 self._repaint_pending = False
                 self._refilter_pending = False
-
-                # Send the new geometry BEFORE push_frame's
-                # SDL_SetWindowSize, so the WM sees one geometry change
-                # carrying the new origin and the new size together
-                # rather than a resize now and a move a frame later.
-                new_h, new_w = int(arr.shape[0]), int(arr.shape[1])
-                if (new_w, new_h) != self._current_size:
-                    self._on_size_change(new_w, new_h)
-
-                # _prepare_alpha, not push_frame(arr) directly. This is
-                # the path every frame takes; the re-filter branch above
-                # is only reached after set_filters(). Missing it here
-                # meant an alpha window uploaded straight (unassociated)
-                # alpha for its entire lifetime, which a premultiplied
-                # compositor renders as opaque — see _prepare_alpha.
-                arr = self._prepare_alpha(arr)
-                resized = self._win.push_frame(arr)
+                resized = await self._show(frame)
                 if self._debug_frames:
-                    self._log_push(frame, arr, resized)
+                    self._log_push(frame, frame.data, resized)
 
                 await asyncio.sleep(0)
         finally:
@@ -512,12 +515,7 @@ class DisplayClient:
         third-party filter that returns a buffer it keeps and reuses
         across frames would be corrupted and double-premultiplied.
         """
-        if (
-            not self._premultiply
-            or _compat.LEGACY_PREMULTIPLY
-            or self._win is None
-            or not self._win.alpha_active
-        ):
+        if not self._needs_premultiply():
             return arr
         if arr.flags.writeable:
             _filters_alpha._premultiply_inplace(arr)
@@ -559,19 +557,25 @@ class DisplayClient:
             resized,
         )
 
-    def _stable_frame(self, frame: Frame) -> np.ndarray:
-        """Frame pixels that will not change under us while filters run.
+    def _needs_premultiply(self) -> bool:
+        return not (
+            not self._premultiply
+            or _compat.LEGACY_PREMULTIPLY
+            or self._win is None
+            or not self._win.alpha_active
+        )
+
+    def _stable_source(self, frame: Frame) -> np.ndarray:
+        """Frame pixels that will not change under us while we work on them.
 
         `frame.data` is a live view into shared memory, and the writer
-        keeps flipping between only two segments — so a filter chain
-        running in a thread-pool executor for longer than two frame
-        intervals can be reading a segment the writer has re-entered.
-        With filters configured, copy once into a reusable scratch array
-        (one memcpy, no per-frame allocation); with no filters the array
-        goes straight into push_frame's memmove on this same thread, so
-        the exposure is microseconds and the copy is not worth paying.
+        keeps flipping between only two segments, so work on a worker
+        thread could read a segment the writer has re-entered. Copy once
+        into a reusable scratch array (one memcpy, no per-frame
+        allocation). The scratch is ours, so it is writable and the
+        premultiply can run on it in place without a second copy.
         """
-        if not self._filters or _compat.LEGACY_STABLE_FRAME:
+        if _compat.LEGACY_STABLE_FRAME:
             return frame.data
         copy_latest = getattr(self._buf, "copy_latest", None)
         if not callable(copy_latest):
@@ -579,35 +583,104 @@ class DisplayClient:
         if self._scratch is None or self._scratch.shape != frame.data.shape:
             self._scratch = np.empty(frame.data.shape, dtype=np.uint8)
         stable = copy_latest(self._scratch)
-        data: np.ndarray = stable.data if stable is not None else frame.data
-        return data
+        return self._scratch if stable is not None else frame.data
 
-    async def _run_filters(self, arr: np.ndarray) -> np.ndarray:
+    async def _show(self, frame: Frame) -> bool:
+        """Filter, premultiply, upload and present one frame.
+
+        Everything that grows with the frame runs on a worker thread: the
+        filter chain (a Pillow resize or scipy blur can take tens of
+        milliseconds), the copy out of shared memory and the premultiply
+        (~25 ms at 2560x1440 in numpy). Their final output is written
+        straight into the locked texture memory, so there is no extra
+        full-frame copy. The event loop — shared with BrowserBridge's CDP
+        receive loop and the caller's own code — only locks the texture,
+        then unlocks (the GPU upload) and presents.
+
+        Returns whether the frame size changed.
         """
-        Apply the filter chain off the asyncio loop, in the default
-        thread-pool executor. See module docstring point 3: filters
-        like filters.scale() (Pillow resize) and filters.blur()
-        (scipy uniform_filter) are real CPU work — tens of
-        milliseconds is easy to hit at viewport-sized arrays — and
-        running that inline on the same loop that's also polling SDL
-        events and awaiting next_frame() means every other coroutine
-        sharing this loop (BrowserBridge's CDP recv loop, your own
-        automation code) stalls for the duration. wbb's own
-        filters.py functions are all pure functions over numpy arrays
-        with no shared mutable state, so handing them to a thread-pool
-        worker is safe without any additional locking.
+        win = self._win
+        assert win is not None
+        loop = asyncio.get_running_loop()
+        filtered = await self._filtered(frame)
+        h, w = (
+            (int(filtered.shape[0]), int(filtered.shape[1]))
+            if filtered is not None
+            else (frame.height, frame.width)
+        )
+        # Send the new geometry BEFORE the texture's SDL_SetWindowSize, so
+        # the WM sees one geometry change carrying the new origin and the
+        # new size together rather than a resize now and a move a frame
+        # later.
+        window_size = scaled_size(w, h, self._scale)
+        if window_size != self._current_size:
+            self._on_size_change(*window_size)
+
+        locked = win.lock_frame(w, h)
+        if locked is None:
+            # No lockable texture (Win32 layered window, driver quirk).
+            src = filtered if filtered is not None else await loop.run_in_executor(
+                None, self._stable_source, frame
+            )
+            arr = await loop.run_in_executor(None, self._prepare_alpha, src)
+            resized = win.push_frame(arr)
+        else:
+            view, resized = locked
+            try:
+                await loop.run_in_executor(None, self._fill, view, frame, filtered)
+            finally:
+                del view
+                win.unlock_and_present()
+        self._frames_presented += 1
+        return resized
+
+    async def _filtered(self, frame: Frame) -> np.ndarray | None:
+        """The filter chain's output, or None without filters.
+
+        Runs on a worker thread; wbb's filters are pure functions over
+        numpy arrays, so that needs no locking.
         """
         if not self._filters:
-            return arr
+            return None
 
-        def _apply() -> np.ndarray:
-            result = arr
+        def _job() -> np.ndarray:
+            result = self._stable_source(frame)
             for f in self._filters:
                 result = f(result)
             return result
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _apply)
+        return await asyncio.get_running_loop().run_in_executor(None, _job)
+
+    def _fill(self, view: np.ndarray, frame: Frame, filtered: np.ndarray | None) -> None:
+        """Write the final pixels of `frame` into the texture memory `view`.
+
+        Worker thread. Without filters the frame is copied straight from
+        shared memory (`copy_latest`, which retries if the writer moves
+        underneath) and premultiplied in place; with filters, their
+        output is premultiplied into the view in one pass.
+        """
+        premultiply = self._needs_premultiply()
+        if filtered is None:
+            copy_latest = getattr(self._buf, "copy_latest", None)
+            copied = (
+                copy_latest(view)
+                if callable(copy_latest) and not _compat.LEGACY_STABLE_FRAME
+                else None
+            )
+            if copied is None:
+                np.copyto(view, frame.data)
+            if premultiply:
+                _filters_alpha._premultiply_inplace(view)
+            return
+        if premultiply:
+            _filters_alpha._premultiply_into(filtered, view)
+        else:
+            np.copyto(view, filtered, casting="unsafe")
+
+    @property
+    def frames_presented(self) -> int:
+        """Frames uploaded and presented since run_async() started."""
+        return self._frames_presented
 
     def stop(self) -> None:
         self._stop_requested = True

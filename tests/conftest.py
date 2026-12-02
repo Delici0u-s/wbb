@@ -23,13 +23,39 @@ def _have_display() -> bool:
     )
 
 
+def _have_chrome() -> bool:
+    from wbb.browser import _find_chrome
+
+    try:
+        _find_chrome()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _have_electron() -> bool:
+    from wbb.electron import ElectronUnavailable, installed_binary
+
+    try:
+        return installed_binary() is not None
+    except ElectronUnavailable:
+        return False
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if _have_display():
-        return
-    skip = pytest.mark.skip(reason="needs an X11 display, PySDL2 and python-xlib")
+    skips = {}
+    if not _have_display():
+        skips["display"] = pytest.mark.skip(reason="needs an X11 display, PySDL2 and python-xlib")
+    if not _have_chrome():
+        skips["chrome"] = pytest.mark.skip(reason="needs Chrome/Chromium (or CHROME_PATH)")
+    if not _have_electron():
+        skips["electron"] = pytest.mark.skip(
+            reason="needs Electron installed (python -m wbb.electron install, or WBB_ELECTRON_PATH)"
+        )
     for item in items:
-        if "display" in item.keywords:
-            item.add_marker(skip)
+        for marker, skip in skips.items():
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 @pytest.fixture

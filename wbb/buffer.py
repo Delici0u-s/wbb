@@ -10,9 +10,10 @@ Architecture
 * The metadata segment contains a single byte: 0 → current is A, 1 → B.
   Writers flip the byte after finishing a write so readers always see a
   complete frame.
-* All read/write coordination uses a ``threading.Event`` so that
-  ``await buf.next_frame()`` and async iteration are driven by actual frame
-  arrival rather than polling.
+* ``await buf.next_frame()`` and async iteration are driven by actual frame
+  arrival. Waiters in the writer's process are woken through a
+  ``threading.Condition``; waiters in other processes through a sequence
+  word in the metadata segment (a futex on Linux, see ``_wake.py``).
 
 Cross-process usage
 -------------------
@@ -37,6 +38,7 @@ from contextlib import suppress
 import numpy as np
 
 from wbb._shm import ShmSegment, unlink_if_exists  # thin OS-agnostic wrapper (see _shm.py)
+from wbb._wake import SharedWake
 from wbb.frame import Frame
 
 log = logging.getLogger(__name__)
@@ -46,8 +48,17 @@ log = logging.getLogger(__name__)
 #   [0]      uint8  — active buffer index (0=A, 1=B)
 #   [1..8]   uint64 — frame_id of the frame currently in the active buffer
 #   [9..16]  double — timestamp (time.monotonic())
+#   [20..23] uint32 — wake sequence, bumped on every write (see _wake.py);
+#                     4-byte aligned because a futex word must be
 _META_FMT = "<BQd"
-_META_SIZE = struct.calcsize(_META_FMT)
+_META_FIELDS_SIZE = struct.calcsize(_META_FMT)
+_WAKE_OFFSET = (_META_FIELDS_SIZE + 3) // 4 * 4
+_META_SIZE = _WAKE_OFFSET + 4
+
+#: How often a reader in another process checks for a new frame where no
+#: futex is available (non-Linux). Waiters in the writer's own process are
+#: woken immediately regardless.
+DEFAULT_POLL_INTERVAL = 0.002
 
 
 #: Retry budget for copy_latest()'s seqlock. Each attempt is one
@@ -79,8 +90,12 @@ class FrameBuffer:
         *,
         attach: bool = False,
         on_conflict: str = "replace",
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
     ) -> None:
         """
+        `poll_interval` is how often a reader in another process looks for
+        a new frame on platforms without a futex (everything but Linux).
+
         `on_conflict` decides what happens when segments with this name
         already exist (`attach=False` only):
 
@@ -122,6 +137,11 @@ class FrameBuffer:
         # numpy views (zero-copy) into each buffer
         self._arr_a = np.frombuffer(self._shm_a.buf, dtype=np.uint8).reshape((height, width, 4))
         self._arr_b = np.frombuffer(self._shm_b.buf, dtype=np.uint8).reshape((height, width, 4))
+        self._poll_interval = poll_interval
+        self._wake = SharedWake(
+            np.frombuffer(self._shm_meta.buf, dtype=np.uint32, count=1, offset=_WAKE_OFFSET),
+            poll_interval,
+        )
 
         # writer-side: which buffer is being written next
         self._write_index: int = 0
@@ -176,14 +196,13 @@ class FrameBuffer:
             fid = self._frame_counter
             ts = time.monotonic()
             packed = struct.pack(_META_FMT, next_idx, fid, ts)
-            self._shm_meta.buf[:_META_SIZE] = packed
+            self._shm_meta.buf[:_META_FIELDS_SIZE] = packed
             self._write_index = next_idx
+            self._wake.bump()
 
         with self._cv:
             self._generation += 1
             self._cv.notify_all()
-        # self._new_frame_event.set()
-        # self._new_frame_event.clear()
         return fid
 
     # ------------------------------------------------------------------
@@ -206,7 +225,7 @@ class FrameBuffer:
                 f"FrameBuffer {self.name!r} is closed; read() after close() would "
                 "hand out a view into an unmapped segment."
             )
-        raw = bytes(self._shm_meta.buf[:_META_SIZE])
+        raw = bytes(self._shm_meta.buf[:_META_FIELDS_SIZE])
         idx, fid, ts = struct.unpack(_META_FMT, raw)
         arr = self._arr_a if idx == 0 else self._arr_b
         view = arr.view()
@@ -248,10 +267,10 @@ class FrameBuffer:
         for attempt in range(_COPY_RETRIES):
             if attempt:
                 time.sleep(0)
-            raw = bytes(self._shm_meta.buf[:_META_SIZE])
+            raw = bytes(self._shm_meta.buf[:_META_FIELDS_SIZE])
             idx, fid, ts = struct.unpack(_META_FMT, raw)
             np.copyto(out, self._arr_a if idx == 0 else self._arr_b)
-            raw2 = bytes(self._shm_meta.buf[:_META_SIZE])
+            raw2 = bytes(self._shm_meta.buf[:_META_FIELDS_SIZE])
             if raw2 == raw:
                 view = out.view()
                 view.flags.writeable = False
@@ -284,17 +303,47 @@ class FrameBuffer:
             return self._wait_executor
 
     async def next_frame(self, timeout: float = 5.0) -> Frame:
+        """Wait for a frame newer than the current one, then `read()` it.
+
+        Returns on a new frame from any process, on `wake()` in this
+        process, on `close()`, or after `timeout` seconds (then with the
+        frame already committed; it never raises for a timeout).
+        """
         loop = asyncio.get_running_loop()
-
-        def _wait_for_new_generation(seen_gen: int) -> bool:
-            with self._cv:
-                return self._cv.wait_for(lambda: self._generation != seen_gen, timeout=timeout)
-
         seen_gen = self._generation
+        seen_seq = self._wake.value()
         await loop.run_in_executor(
-            self._ensure_wait_executor(), _wait_for_new_generation, seen_gen
+            self._ensure_wait_executor(), self._wait_for_change, seen_gen, seen_seq, timeout
         )
         return self.read()
+
+    def _wait_for_change(self, seen_gen: int, seen_seq: int, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+
+        def changed() -> bool:
+            return (
+                self._closed
+                or self._generation != seen_gen
+                or self._wake.value() != seen_seq
+            )
+
+        while not changed():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if self._wake.blocking:
+                # Wakes on a write from any process (sequence changed) and
+                # on wake()/close() here (wake_all without a change).
+                self._wake.wait(seen_seq, remaining)
+            else:
+                # No futex: the Condition still wakes us at once for writes
+                # and wake() in this process; other processes' writes are
+                # seen at the next poll.
+                with self._cv:
+                    self._cv.wait_for(
+                        lambda: self._generation != seen_gen or self._closed,
+                        timeout=min(remaining, self._poll_interval),
+                    )
 
     def __del__(self) -> None:
         """Best-effort release for a buffer that was never closed.
@@ -339,6 +388,7 @@ class FrameBuffer:
         with self._cv:
             self._generation += 1
             self._cv.notify_all()
+        self._wake.wake_all()
 
     async def __aiter__(self) -> AsyncIterator[Frame]:
         while True:
@@ -394,6 +444,7 @@ class FrameBuffer:
         with self._cv:
             self._generation += 1
             self._cv.notify_all()
+        self._wake.release()
 
         self._arr_a = None  # type: ignore[assignment]
         self._arr_b = None  # type: ignore[assignment]

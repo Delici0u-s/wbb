@@ -9,7 +9,7 @@ Render a live website into an off-screen pixel buffer and expose it as a program
 ```bash
 pip install wbb
 # or even better
-pip install 'wbb[all]'        # display + both placement backends + fast-jpeg
+pip install 'wbb[all]'        # display + both placement backends + fast-jpeg + fast-alpha
 ```
 
 System requirements:
@@ -22,12 +22,13 @@ System requirements:
 Each extra maps to a specific capability. The display window and the placement backends are optional and platform-specific, so pick the one that matches your desktop.
 
 ```bash
-pip install 'wbb[all]'        # display + both placement backends + fast-jpeg
+pip install 'wbb[all]'        # display + both placement backends + fast-jpeg + fast-alpha
 
 pip install 'wbb[display]'    # PySDL2 + pysdl2-dll — the SDL2 DisplayClient window
 pip install 'wbb[kde]'        # pydbus + PyGObject — KWin placement backend (KDE, X11 OR Wayland)
 pip install 'wbb[x11]'        # python-xlib — EWMH placement backend (non-KDE X11 desktops)
 pip install 'wbb[fast-jpeg]'  # PyTurboJPEG — much faster screencast JPEG decode
+pip install 'wbb[fast-alpha]' # OpenCV — parallel PNG decode and fast alpha premultiply (transparency)
 pip install 'wbb[dev]'        # pytest, mypy, ruff
 ```
 
@@ -86,7 +87,7 @@ asyncio.run(main())
 
 ### `wbb.buffer`
 
-#### `class FrameBuffer(name, width, height, *, attach=False)`
+#### `class FrameBuffer(name, width, height, *, attach=False, on_conflict="replace", poll_interval=0.002)`
 
 Shared, mutable RGBA pixel buffer backed by two POSIX shared-memory segments (`<name>_a`, `<name>_b`) plus a small metadata segment that tracks which one is current. The writer alternates buffers and flips a pointer after each write, so a reader never sees a torn frame.
 
@@ -94,6 +95,7 @@ Shared, mutable RGBA pixel buffer backed by two POSIX shared-memory segments (`<
   - `name: str` — shared-memory identifier. Two `FrameBuffer` instances (same process or different processes) with the same name attach to the same data.
   - `width, height: int` — frame dimensions. The writer's `write()` calls must match exactly.
   - `attach: bool` — `False` (default) creates and owns the segments; `True` attaches to segments created elsewhere. Only the owner should call `unlink()`.
+  - `poll_interval: float` — only used outside Linux: how often a reader in *another process* checks for a new frame. On Linux readers in other processes are woken by a futex the moment a frame is written; readers in the writer's own process are always woken immediately.
 
 ```python
 buf = FrameBuffer("ex01", 1280, 720)          # creates segments
@@ -116,7 +118,7 @@ del frame  # release the view
 
 ##### `async FrameBuffer.next_frame(timeout: float = 5.0) -> Frame`
 
-Blocks, without busy-polling (backed by a `threading.Condition`), until a frame newer than the last one observed arrives, or `timeout` seconds pass, then returns `read()`. On timeout it does **not** raise or return `None`. It just returns whatever is currently committed, so repeated calls under a slow or idle screencast are harmless.
+Blocks, without busy-polling, until a frame newer than the last one observed arrives (written by this process or any other), or `timeout` seconds pass, then returns `read()`. On timeout it does **not** raise or return `None`. It just returns whatever is currently committed, so repeated calls under a slow or idle screencast are harmless.
 
 The blocking wait runs on a small dedicated thread pool owned by the buffer, *not* asyncio's shared default executor. This matters under load: the default executor is also where `BrowserBridge` runs JPEG decode, so parking readers there could starve the decoder when many consumers wait at once. The dedicated pool keeps the two from competing.
 
@@ -171,15 +173,20 @@ frame.crop(0, 0, 640, 360).save("corner.png")
 
 ### `wbb.browser`
 
-#### `class BrowserBridge(buffer, *, width=1280, height=720, screencast_quality=80, screencast_max_fps=30, enable_input=None, headless_args=None, extra_headers=None)`
+#### `class BrowserBridge(buffer, *, width=1280, height=720, screencast_quality=80, screencast_max_fps=30, enable_input=None, headless_args=None, extra_headers=None, screencast_format="jpeg", transparent_background=False, screencast_frames_in_flight=None, gpu="auto")`
 
-Owns one headless Chrome process and its CDP WebSocket connection. Frames arrive via `Page.startScreencast` push, no polling. Each JPEG payload is decoded to RGBA off the event loop and written into `buffer`. With PyTurboJPEG installed, decode goes straight to RGBA in a single libjpeg-turbo pass (no intermediate channel-shuffle copy); without it, Pillow is the fallback.
+Owns one headless Chrome process and its CDP WebSocket connection. Frames arrive via `Page.startScreencast` push, no polling. Each payload is parsed and decoded to RGBA on a worker thread, several frames at once, and written into `buffer`. JPEG decodes with PyTurboJPEG when installed, PNG with OpenCV when installed; Pillow is the fallback for both. Frames are numbered on arrival, and one that finishes decoding after a newer frame was already written is dropped, so the buffer never goes back in time.
 
 - **Parameters**
   - `buffer: FrameBuffer` — destination for decoded frames.
   - `width, height: int` — viewport size, also passed to `Emulation.setDeviceMetricsOverride`.
   - `screencast_quality: int` — JPEG quality 1-100 for the CDP stream.
-  - `screencast_max_fps: int` — upper bound Chrome is asked to push at.
+  - `screencast_max_fps: int` — upper bound on frames per second (`0` for none), enforced by spacing the frame acknowledgements.
+  - `screencast_format: "jpeg" | "png"` and `transparent_background: bool` — PNG plus a transparent background gives frames with alpha.
+  - `screencast_frames_in_flight: int | None` — how many frames Chrome may send before they are acknowledged (CDP `maxFramesInFlight`; `None` keeps Chrome's default of 3). Chrome encodes and wbb decodes in-flight frames in parallel, so raising it (e.g. `6`) lifts the frame rate at large sizes, at the cost of more Chrome CPU. Small viewports already reach 60 fps without it.
+  - `capture_scale: float` — capture frames at this fraction of the viewport (default `1.0`), while the page is still laid out at full size. `0.5` sends a quarter of the pixels, which saves a lot of CPU; size the `FrameBuffer` to `bridge.capture_size` (or `BrowserBridge.capture_size_for(width, height, scale)` before the bridge exists) and show it with `DisplayClient(scale=1 / capture_scale)`.
+  - `backend: "chrome" | "electron"` — `"chrome"` (default) uses the system's Chrome and its screencast (at most 60 fps). `"electron"` renders the page offscreen in Electron and hands over raw frames with alpha, no image encoding at all, at up to 240 fps (set `screencast_max_fps=0` for the maximum). Electron is downloaded automatically the first time it is used (~100 MB, cached per user, checksum-verified); nothing else needs installing. See [Electron backend](#electron-backend).
+  - `gpu: "auto" | "on" | "off"` — `"auto"` (default) renders on the GPU when Chrome can reach a real one and falls back to software otherwise; `"on"` raises instead of falling back; `"off"` forces `--disable-gpu`.
   - `enable_input: Optional[bool]` — `None` or anything but `False` enables `click`/`key`/`type`/`scroll`/`move`/`click_element`; `False` makes all of them raise `RuntimeError`.
   - `headless_args: list[str] | None` — extra Chrome CLI flags, appended after the built-ins.
   - `extra_headers: dict[str, str] | None` — seeds an initial header group (see `header_add` below).
@@ -272,6 +279,39 @@ Thin pass-through async iterator over the underlying `FrameBuffer`.
 
 The buffer this bridge writes into.
 
+##### Electron backend
+
+```python
+async with BrowserBridge(buf, width=2560, height=1440, backend="electron",
+                         capture_scale=0.5, screencast_max_fps=0,
+                         transparent_background=True) as br:
+    await br.navigate("https://example.com")
+```
+
+Everything else (`navigate`, `eval`, input, headers, hooks, `capture_scale`, the pool) works as with Chrome: wbb drives Electron over the same DevTools protocol. Frames arrive as raw pixels through a shared ring, so there is no JPEG/PNG cost and transparency is always available. On Linux it runs without any display connection, so it never shows a window or takes focus and works on servers.
+
+- First use downloads Electron (pinned version, SHA-256 checked against a checksum built into wbb) into the user cache (`~/.cache/wbb` on Linux). Fetch it ahead of time with `python -m wbb.electron install`; `python -m wbb.electron path` prints the binary in use.
+- `WBB_ELECTRON_PATH=/path/to/electron` uses an existing Electron instead of downloading one; `WBB_CACHE_DIR` moves the cache.
+- `screencast_frames_in_flight` sets the number of ring slots (default 6 for Electron).
+- Measured (2560×1440 laid out, `capture_scale=0.5`, display in the same process): 128–143 fps shown, ~1.5 cores for Electron. At full 1440p resolution Electron's own bitmap readback limits it to about 42 fps, below Chrome.
+
+##### `BrowserBridge.gpu_renderer -> str | None`, `.stale_frames_dropped -> int`, `.browser_pid -> int | None`
+
+The hardware renderer Chrome uses (`None` when rendering in software), how many decoded frames were discarded because a newer one had already been written, and Chrome's process id (for CPU accounting).
+
+##### Speed
+
+Headless Chrome draws at 60 Hz, and its screencast never delivers more than about 100 frames per second (a 10 ms minimum capture period in Chromium); the Electron backend goes past that. What decides the rate:
+
+| setting | effect (measured at 2560×1440, see `benchmarks/bench_pipeline.py`) |
+|---|---|
+| `backend="electron"`, `screencast_max_fps=0` | above 60 fps: 125–147 fps at 1280×720, and for a 1440p page with `capture_scale=0.5` |
+| `capture_scale=0.5` + `DisplayClient(scale=2)` | 60 fps in every mode, at about half the Chrome CPU and less Python CPU (text is upscaled) |
+| `gpu="auto"` (default) | page rendering 35 → 60 Hz; JPEG frames 29 → 35 fps |
+| `screencast_frames_in_flight=6` | JPEG 35 → 51 fps, PNG with alpha 24 → 42 fps, ~1.5 more Chrome cores |
+| `wbb[fast-alpha]` | PNG decode ~2× faster and parallel; alpha premultiply ~25× faster |
+| smaller viewport | 1280×720 runs at 60 fps in every mode |
+
 ### `wbb.pool`
 
 #### `class BrowserPool(max_idle: int = 3)` (exported as `BrowserPool`, defined as `ChromePool`)
@@ -336,7 +376,7 @@ pipeline = filters.chain(
 
 Requires the `display` extra (PySDL2 + SDL2). Renders a `FrameBuffer` into a window, running everything (SDL event polling and frame pull) as a single coroutine on the caller's own asyncio loop. No second thread, no second main loop. Filters run off-loop in a thread pool, and frames are uploaded to the GPU via `SDL_LockTexture` (writing straight into the texture's staging memory).
 
-#### `class DisplayClient(buffer, *, title="wbb", wm_class="wbb-display", filters=None, on_mouse_event=None, on_key_event=None, on_scroll_event=None, window_size=None, position=None, monitor=None, always_on_top=False, borderless=False, click_through=False, max_fps=60.0)`
+#### `class DisplayClient(buffer, *, title="wbb", wm_class="wbb-display", filters=None, on_mouse_event=None, on_key_event=None, on_scroll_event=None, window_size=None, position=None, monitor=None, always_on_top=False, borderless=False, click_through=False, max_fps=60.0, vsync=False, scale=1.0, window_type="normal", ...)`
 
 - **Parameters**
   - `buffer` — anything with `.width`, `.height`, and an async `next_frame(timeout)` (i.e. a `FrameBuffer`).
@@ -347,6 +387,11 @@ Requires the `display` extra (PySDL2 + SDL2). Renders a `FrameBuffer` into a win
   - `always_on_top, borderless` — best-effort. `always_on_top` silently no-ops if no placement backend supports it on the current session. `borderless` is unconditional (`SDL_WINDOW_BORDERLESS` at window creation) and always works.
   - `click_through: bool` — real on X11 sessions (via the Shape extension's input region); a clean, logged no-op under KWin's Wayland scripting backend, which has no input-transparency mechanism at all. Check `is_click_through_active()` to know which happened.
   - `max_fps: float` — caps how often frames are pushed (gates entry into the filter chain, not just the final present). `0` disables the cap.
+  - `vsync: bool` — make each present wait for the monitor's vblank. Off by default: compositors (KWin, Mutter, Windows DWM) already sync windows, and the wait blocks the asyncio loop (8–10 ms per frame on a 60 Hz monitor). Turn it on for X11 without a compositor if frames tear.
+  - `scale: float` — window size = frame size × `scale`, stretched on the GPU with linear filtering. Mouse events are reported in window pixels.
+  - `window_type` — a `WindowType` or its value (`"normal"`, `"utility"`, `"dock"`, `"notification"`, `"critical-notification"`). On KWin (XWayland), `"utility"`, `"dock"` and `"notification"` also keep the window from taking keyboard focus when it opens (checked); other window managers decide this themselves.
+
+The filter chain runs on a worker thread, which then writes the final pixels (copied from shared memory, or premultiplied for an alpha window) straight into the locked texture's memory; only unlocking (the GPU upload) and presenting run on the event loop. `DisplayClient.frames_presented` counts presented frames.
 
 ```python
 display = DisplayClient(buf, title="wbb: filtered view", filters=pipeline, window_size=(640, 360))
@@ -464,7 +509,9 @@ In short: you can use wbb in any project, open or closed, under any license. If 
 
 Issues and pull requests welcome. For non-trivial changes, open an issue first to discuss the approach.
 
-Run the tests with `pip install -e '.[dev]'` then `pytest`. Tests marked `display` need an X11 display, PySDL2 and python-xlib, and skip themselves otherwise.
+Run the tests with `pip install -e '.[dev]'` then `pytest`. Tests marked `display` need an X11 display, PySDL2 and python-xlib, and tests marked `chrome` need Chrome or Chromium, and tests marked `electron` need Electron already installed (they never download it); all of them skip themselves otherwise.
+
+Performance changes are measured with `benchmarks/bench_pipeline.py`, which runs a real bridge (and optionally a display, in-process or in a second process) on generated pages and reports frames written and shown, out-of-order frames, event-loop lag and CPU. `--wbb PATH` measures another checkout with the same benchmark, and `--compare BEFORE AFTER` prints two result files side by side.
 
 ## Maintainer notes (publishing)
 

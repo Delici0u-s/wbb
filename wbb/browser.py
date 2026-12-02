@@ -11,8 +11,20 @@ Thread model
 ------------
 * The main public API is ``async``; callers drive it from an event loop.
 * Internally a single ``asyncio`` task drives the WebSocket connection.
-* FrameBuffer writes happen in a thread-pool executor so they do not
-  block the event loop (numpy decode is CPU-bound).
+* Parsing and decoding a frame happen in a thread-pool executor so they
+  do not block the event loop. Several frames can be in flight at once
+  (``screencast_frames_in_flight``); each gets a sequence number on
+  arrival and a frame that finishes decoding after a newer one was
+  already written is dropped, so the buffer never goes backwards.
+* The FrameBuffer write itself runs on the event loop, so there is only
+  ever one writer.
+
+GPU
+---
+``gpu="auto"`` (default) launches Chrome with GPU rasterisation and
+checks which renderer it really got; on a software renderer (SwiftShader,
+llvmpipe) or a failed launch it restarts Chrome with ``--disable-gpu``.
+``bridge.gpu_renderer`` reports what is in use.
 
 Chrome detection
 ----------------
@@ -42,7 +54,13 @@ import websockets
 
 from wbb import _compat
 from wbb.buffer import FrameBuffer
-from wbb.codec import decode_frame, turbojpeg_available
+from wbb.codec import (
+    bgra_premultiplied_to_rgba,
+    decode_frame,
+    parse_and_decode,
+    resize_rgba,
+    turbojpeg_available,
+)
 from wbb.frame import Frame
 
 log = logging.getLogger(__name__)
@@ -162,6 +180,89 @@ def _find_chrome() -> str:
 
 
 # ---------------------------------------------------------------------------
+# GPU
+# ---------------------------------------------------------------------------
+
+#: Values accepted for BrowserBridge(gpu=...).
+GPU_MODES = ("auto", "on", "off")
+
+#: Flags that put Chrome's rasteriser on the real GPU, per platform. On
+#: Linux, dropping --disable-gpu alone still lands on SwiftShader; ANGLE
+#: over EGL reaches the driver. Elsewhere Chrome's default GPU path is used.
+_GPU_ARGS: dict[str, list[str]] = {
+    "linux": ["--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist"],
+}
+_GPU_ARGS_DEFAULT = ["--ignore-gpu-blocklist"]
+
+#: Substrings (lowercase) of WebGL renderer names that mean "software".
+_SOFTWARE_RENDERERS = ("swiftshader", "llvmpipe", "softpipe", "software", "basic render")
+
+_RENDERER_JS = """(() => {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    if (!gl) return null;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    return gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  } catch (e) { return null; }
+})()"""
+
+
+def _gpu_args(platform: str = sys.platform) -> list[str]:
+    for prefix, args in _GPU_ARGS.items():
+        if platform.startswith(prefix):
+            return list(args)
+    return list(_GPU_ARGS_DEFAULT)
+
+
+def _is_software_renderer(renderer: str | None) -> bool:
+    if not renderer:
+        return True
+    name = renderer.lower()
+    return any(s in name for s in _SOFTWARE_RENDERERS)
+
+
+# ---------------------------------------------------------------------------
+# Backends
+# ---------------------------------------------------------------------------
+
+#: Values accepted for BrowserBridge(backend=...).
+BACKENDS = ("chrome", "electron")
+
+#: The Electron backend's main-process script (shipped with wbb).
+_ELECTRON_MAIN = Path(__file__).resolve().parent / "electron" / "main.js"
+#: Electron's offscreen rendering accepts frame rates up to this.
+_ELECTRON_MAX_FPS = 240
+#: Electron ring slots when screencast_frames_in_flight is not given.
+#: Electron delivers frames in bursts; 6 slots absorb them (measured at
+#: 720p: 3 slots 121 fps, 6 slots 146 fps). They cost memory only: the
+#: frame rate itself is set by screencast_max_fps.
+_DEFAULT_ELECTRON_SLOTS = 6
+#: How long Electron may take to connect its frame socket after launch.
+_ELECTRON_CONNECT_TIMEOUT = 10.0
+
+
+# ---------------------------------------------------------------------------
+# Screencast message sniffing
+# ---------------------------------------------------------------------------
+
+#: The method key of a screencast frame event, as it appears in the raw
+#: JSON. Frames are by far the largest messages, so they are recognised
+#: without parsing and parsed on the decode thread instead of the loop.
+_FRAME_MARKER = '"method":"Page.screencastFrame"'
+#: How far from either end of a message the marker is looked for. The
+#: image payload sits in between, so the method key is near one end
+#: whatever order Chrome writes the keys in.
+_FRAME_MARKER_WINDOW = 256
+
+
+def _is_frame_message(raw: str) -> bool:
+    return (
+        _FRAME_MARKER in raw[:_FRAME_MARKER_WINDOW]
+        or _FRAME_MARKER in raw[-_FRAME_MARKER_WINDOW:]
+    )
+
+
+# ---------------------------------------------------------------------------
 # Event hook registry
 # ---------------------------------------------------------------------------
 
@@ -209,12 +310,39 @@ class BrowserBridge:
     screencast_quality:
         JPEG quality (1–100) for the CDP screencast stream.
     screencast_max_fps:
-        Upper bound on frames per second. Enforced by pacing the
-        screencast acknowledgements in wall-clock time, so a page that
-        paints rarely still delivers every frame it produces. (Chrome's
-        own ``everyNthFrame`` counts compositor frames instead, which
-        silently starves static pages; it is only used on the legacy
-        ``ack_after_write=False`` path.)
+        Upper bound on frames per second; 0 for no cap. Enforced by
+        spacing the screencast acknowledgements in wall-clock time, so a
+        page that paints rarely still delivers every frame it produces.
+        (Chrome's own ``everyNthFrame`` counts compositor frames instead,
+        which silently starves static pages; it is only used on the
+        legacy ``ack_after_write=False`` path.)
+    screencast_frames_in_flight:
+        How many frames Chrome may have sent but not yet had acknowledged
+        (CDP ``maxFramesInFlight``). Chrome encodes in-flight frames in
+        parallel and wbb decodes them in parallel, so a higher value
+        raises the frame rate at large sizes at the cost of more CPU.
+        ``None`` keeps Chrome's default (3).
+    capture_scale:
+        Frames are captured at this fraction of the viewport (1.0 = full
+        size), while the page is still laid out at full size. 0.5 sends a
+        quarter of the pixels: Chrome encodes less and wbb decodes less,
+        which saves a lot of CPU. Size the FrameBuffer to
+        ``capture_size`` and show it with ``DisplayClient(scale=1 /
+        capture_scale)`` for a full-size window (upscaled on the GPU).
+    backend:
+        ``"chrome"`` (default): headless Chrome/Chromium from the system,
+        frames from the CDP screencast (at most 60 fps; JPEG or PNG
+        encoded by Chrome, decoded here). ``"electron"``: Electron's
+        offscreen rendering, raw frames with alpha and no encode/decode,
+        up to 240 fps (``screencast_max_fps``; 0 means 240). Electron is
+        downloaded once on first use and cached (see ``wbb.electron``).
+        ``screencast_format``/``screencast_quality`` do not apply to it;
+        ``transparent_background`` does.
+    gpu:
+        ``"auto"`` (default): render on the GPU when Chrome can reach a
+        real one, otherwise fall back to software. ``"on"``: require the
+        GPU and raise if only a software renderer is available.
+        ``"off"``: always software (``--disable-gpu``).
     enable_input:
         If False, all ``click`` / ``key`` / ``type`` methods raise.
         Setting this explicitly to True enables input; False disables
@@ -237,9 +365,29 @@ class BrowserBridge:
         screencast_format: str = "jpeg",
         transparent_background: bool = False,
         ack_after_write: bool = True,
+        screencast_frames_in_flight: int | None = None,
+        gpu: str = "auto",
+        capture_scale: float = 1.0,
+        backend: str = "chrome",
     ) -> None:
+        if backend not in BACKENDS:
+            raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+        self._backend = backend
+        self._electron: Any = None  # wbb.electron._channel.FrameChannel while running
         if screencast_format not in ("jpeg", "png"):
             raise ValueError(f"screencast_format must be 'jpeg' or 'png', got {screencast_format!r}")
+        if not 0 < capture_scale <= 1:
+            raise ValueError(f"capture_scale must be in (0, 1], got {capture_scale!r}")
+        self._capture_scale = capture_scale
+        if gpu not in GPU_MODES:
+            raise ValueError(f"gpu must be one of {GPU_MODES}, got {gpu!r}")
+        if screencast_frames_in_flight is not None and screencast_frames_in_flight < 1:
+            raise ValueError(
+                f"screencast_frames_in_flight must be >= 1 or None, got {screencast_frames_in_flight!r}"
+            )
+        self._gpu = gpu
+        self._gpu_renderer: str | None = None
+        self._frames_in_flight = screencast_frames_in_flight
         self._buf = buffer
         self._width = width
         self._height = height
@@ -253,8 +401,14 @@ class BrowserBridge:
         self._min_screencast_interval = (
             1.0 / screencast_max_fps if screencast_max_fps and self._ack_after_write else 0.0
         )
-        self._last_ack_at = 0.0
-        if transparent_background and screencast_format != "png":
+        self._next_ack_at = 0.0
+        # Frame ordering: sequence numbers are assigned on arrival (in
+        # socket order, on the loop); a frame whose decode finishes after a
+        # newer one was written is dropped rather than written over it.
+        self._frame_seq = 0
+        self._last_written_seq = 0
+        self._stale_dropped = 0
+        if transparent_background and screencast_format != "png" and backend == "chrome":
             log.warning(
                 "transparent_background=True with screencast_format=%r: JPEG has "
                 "no alpha channel, so every decoded pixel will be opaque. Use "
@@ -279,30 +433,100 @@ class BrowserBridge:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         self._drainer: threading.Thread | None = None
+        self._warn_if_buffer_mismatch()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Launch Chrome and connect the CDP WebSocket."""
-        chrome = _find_chrome()
-        args = [
-            chrome,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            f"--window-size={self._width},{self._height}",
-            "--remote-debugging-port=0",  # OS-assigned port
-        ]
-        # Note: --default-background-color= is deliberately NOT passed.
-        # Its value format is undocumented, it is a Blink switch rather
-        # than a browser one, and passing it correlated with Chrome
-        # failing to publish a page target at all. The documented path is
-        # Emulation.setDefaultBackgroundColorOverride, sent below once
-        # the session is attached.
-        args += ["about:blank", *self._extra_args]
+        """Launch Chrome, connect the CDP WebSocket, start the screencast."""
+        await self._launch_checking_gpu()
+
+        if self._header_groups:
+            await self._push_headers()
+
+        if self._transparent:
+            # Documented for Page.captureScreenshot; whether the screencast
+            # path honours it is NOT confirmed here — see the open questions.
+            # It is a cheap call either way and does nothing harmful if the
+            # screencast ignores it.
+            await self._send(
+                "Emulation.setDefaultBackgroundColorOverride",
+                color={"r": 0, "g": 0, "b": 0, "a": 0},
+            )
+
+        if self._backend == "electron":
+            # The offscreen window's size and zoom set the viewport, and it
+            # paints on its own; there is no screencast to start.
+            return
+
+        # Set viewport
+        await self._send(
+            "Emulation.setDeviceMetricsOverride",
+            width=self._width,
+            height=self._height,
+            deviceScaleFactor=1,
+            mobile=False,
+        )
+
+        # Start screencast
+        await self._start_screencast()
+
+    async def _launch_checking_gpu(self) -> None:
+        """Launch Chrome per the `gpu` mode, verifying the renderer."""
+        if self._gpu == "off":
+            await self._launch(use_gpu=False)
+            return
+        try:
+            await self._launch(use_gpu=True)
+            renderer = await self.eval(_RENDERER_JS)
+        except Exception as exc:
+            if self._gpu == "on":
+                await self.stop()
+                raise RuntimeError(f"gpu='on': Chrome failed to start with the GPU: {exc}") from exc
+            log.info("GPU launch failed (%s); restarting Chrome without the GPU", exc)
+            await self.stop()
+            await self._launch(use_gpu=False)
+            return
+        if _is_software_renderer(renderer):
+            if self._gpu == "on":
+                await self.stop()
+                raise RuntimeError(
+                    f"gpu='on' but Chrome only has a software renderer ({renderer!r})"
+                )
+            log.info(
+                "No hardware GPU renderer (%r); restarting Chrome without the GPU", renderer
+            )
+            await self.stop()
+            await self._launch(use_gpu=False)
+            return
+        self._gpu_renderer = renderer
+        log.info("Chrome renders on the GPU: %s", renderer)
+
+    async def _launch(self, *, use_gpu: bool) -> None:
+        """Start Chrome, connect, and attach to its page target."""
+        self._session_id = None
+        self._gpu_renderer = None
+        if self._backend == "electron":
+            args = await self._electron_args(use_gpu)
+        else:
+            args = [
+                _find_chrome(),
+                "--headless=new",
+                "--no-sandbox",
+                *(_gpu_args() if use_gpu else ["--disable-gpu"]),
+                "--disable-dev-shm-usage",
+                f"--window-size={self._width},{self._height}",
+                "--remote-debugging-port=0",  # OS-assigned port
+            ]
+            # Note: --default-background-color= is deliberately NOT passed.
+            # Its value format is undocumented, it is a Blink switch rather
+            # than a browser one, and passing it correlated with Chrome
+            # failing to publish a page target at all. The documented path is
+            # Emulation.setDefaultBackgroundColorOverride, sent below once
+            # the session is attached.
+            args += ["about:blank", *self._extra_args]
         log.debug("Launching: %s", " ".join(args))
         # Popen only forks/execs; nothing here waits on the child.
         self._proc = subprocess.Popen(  # noqa: ASYNC220
@@ -341,31 +565,56 @@ class BrowserBridge:
         await self._send("Runtime.enable")
         await self._send("Network.enable")
         await self._send("Target.setDiscoverTargets", discover=True)
+        if self._electron is not None:
+            try:
+                await asyncio.wait_for(
+                    self._electron.connected.wait(), timeout=_ELECTRON_CONNECT_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                raise RuntimeError(
+                    "Electron started but never connected its frame channel; run with "
+                    "logging at DEBUG to see its output."
+                ) from None
 
-        if self._header_groups:
-            await self._push_headers()
+    async def _electron_args(self, use_gpu: bool) -> list[str]:
+        """Fetch Electron if needed, open the frame channel, build the command line."""
+        from wbb.electron import ensure_electron
+        from wbb.electron._channel import FrameChannel
 
-        if self._transparent:
-            # Documented for Page.captureScreenshot; whether the screencast
-            # path honours it is NOT confirmed here — see the open questions.
-            # It is a cheap call either way and does nothing harmful if the
-            # screencast ignores it.
-            await self._send(
-                "Emulation.setDefaultBackgroundColorOverride",
-                color={"r": 0, "g": 0, "b": 0, "a": 0},
-            )
-
-        # Set viewport
-        await self._send(
-            "Emulation.setDeviceMetricsOverride",
-            width=self._width,
-            height=self._height,
-            deviceScaleFactor=1,
-            mobile=False,
+        exe = await asyncio.get_running_loop().run_in_executor(None, ensure_electron)
+        if self._electron is not None:
+            await self._electron.close()
+        cw, ch = self.capture_size
+        self._electron = FrameChannel(
+            self._frames_in_flight or _DEFAULT_ELECTRON_SLOTS,
+            cw * ch * 4,
+            self._on_electron_announce,
         )
-
-        # Start screencast
-        await self._start_screencast()
+        await self._electron.start()
+        config = {
+            **self._electron.config(),
+            "width": cw,
+            "height": ch,
+            "zoom": self._capture_scale,
+            "fps": min(self._sfps, _ELECTRON_MAX_FPS) if self._sfps else _ELECTRON_MAX_FPS,
+            "transparent": self._transparent,
+            "gpu": use_gpu,
+        }
+        args = [
+            str(exe),
+            "--no-sandbox",
+            "--remote-debugging-port=0",
+            # Frames are exactly the window size, whatever the screen's scale.
+            "--force-device-scale-factor=1",
+        ]
+        if sys.platform.startswith("linux"):
+            # No display connection at all: works without X11/Wayland, and
+            # nothing can ever appear on screen or take focus. Measured as
+            # fast as rendering through the desktop's display.
+            args.append("--ozone-platform=headless")
+        if not use_gpu:
+            args.append("--disable-gpu")
+        return [*args, *self._extra_args, str(_ELECTRON_MAIN), f"--wbb-config={json.dumps(config)}"]
 
     async def _start_screencast(self) -> None:
         # everyNthFrame counts *compositor* frames, not wall-clock time,
@@ -386,10 +635,12 @@ class BrowserBridge:
             every_nth = max(1, round(60 / self._sfps)) if self._sfps else 1
         params: dict[str, Any] = {
             "format": self._screencast_format,
-            "maxWidth": self._width,
-            "maxHeight": self._height,
+            "maxWidth": self.capture_size[0],
+            "maxHeight": self.capture_size[1],
             "everyNthFrame": every_nth,
         }
+        if self._frames_in_flight is not None:
+            params["maxFramesInFlight"] = self._frames_in_flight
         if self._screencast_format == "jpeg":
             # quality is meaningless for PNG; CDP ignores it, but sending
             # it anyway makes the log confusing when debugging a
@@ -398,7 +649,7 @@ class BrowserBridge:
         if self._screencast_format == "png" and turbojpeg_available():
             log.debug(
                 "screencast_format='png': the libjpeg-turbo fast path does not "
-                "apply, decode goes through Pillow."
+                "apply; decode goes through OpenCV if installed, else Pillow."
             )
         await self._send("Page.startScreencast", **params)
 
@@ -409,9 +660,20 @@ class BrowserBridge:
         about:blank needs its screencast re-pointed at the new viewport
         and re-started so the new consumer actually receives pushes.
         """
+        if self._electron is not None:
+            self._electron.pause(False)
+            return
         with suppress(Exception):
             await self._send("Page.stopScreencast")
         await self._start_screencast()
+
+    async def _pause_frames(self) -> None:
+        """Stop delivering frames until _restart_screencast() (pool release)."""
+        if self._electron is not None:
+            self._electron.pause(True)
+            return
+        with suppress(Exception):
+            await self._send("Page.stopScreencast")
 
     def _clear_hooks(self) -> None:
         """Drop all registered event callbacks.
@@ -542,6 +804,9 @@ class BrowserBridge:
                 # kill() hang shutdown forever — cap it too.
                 with suppress(Exception):
                     await asyncio.wait_for(loop.run_in_executor(None, self._proc.wait), timeout=2)
+        if self._electron is not None:
+            await self._electron.close()
+            self._electron = None
 
     async def __aenter__(self) -> BrowserBridge:  # noqa: PYI034 (no typing.Self on 3.10)
         await self.start()
@@ -623,6 +888,12 @@ class BrowserBridge:
     async def _recv_loop_inner(self) -> None:
         assert self._ws
         async for raw in self._ws:
+            if self._ack_after_write and isinstance(raw, str) and _is_frame_message(raw):
+                # Parsed on the decode thread, not here: a large PNG frame's
+                # JSON parse alone costs milliseconds.
+                self._frame_seq += 1
+                self._fire_and_forget(self._on_screencast_frame(raw, self._frame_seq))
+                continue
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
@@ -643,7 +914,8 @@ class BrowserBridge:
                     # not block draining the socket, so this one event
                     # gets its own task. Track it so teardown can await
                     # in-flight frames instead of orphaning them.
-                    self._fire_and_forget(self._on_screencast_frame(params))
+                    self._frame_seq += 1
+                    self._fire_and_forget(self._on_screencast_frame(params, self._frame_seq))
                 else:
                     # Navigate/load/console/error hooks are cheap and
                     # already-async; await them inline rather than
@@ -679,61 +951,121 @@ class BrowserBridge:
             desc = params.get("exceptionDetails", {}).get("text", "")
             await self._hooks.fire("error", description=desc)
 
-    async def _on_screencast_frame(self, params: dict[str, Any]) -> None:
+    async def _on_screencast_frame(self, message: str | dict[str, Any], seq: int) -> None:
         """Decode one screencast frame and commit it to the FrameBuffer.
+
+        `message` is the raw JSON of the event or its parsed `params`;
+        `seq` is its arrival number.
 
         Ack ordering
         ------------
-        `Page.screencastFrameAck` is Chrome's flow control: it does not
-        push the next frame until the previous one is acked. Acking
-        *before* the decode (the old behaviour) throws that away — frame
-        N+1 arrives while N is still in the executor, both tasks race to
-        `_buf.write()`, and the default executor's completion order is
-        not the arrival order, so an older frame can land on top of a
-        newer one. With `ack_after_write=True` (the default) exactly one
-        frame is ever in flight, which makes ordering structural rather
-        than lucky. Set `ack_after_write=False` to restore the old
-        pipelined behaviour if you would rather have throughput than
-        ordering.
+        `Page.screencastFrameAck` is Chrome's flow control: it sends at
+        most `maxFramesInFlight` frames (default 3) before it gets an ack.
+        With `ack_after_write=True` (the default) a frame is acked only
+        after it was written, so at most that many are being decoded at
+        once. They finish in any order; one that finishes after a newer
+        frame was written is dropped (`stale_frames_dropped`), so the
+        buffer never goes back in time. `ack_after_write=False` acks on
+        arrival instead (no bound on decodes in flight).
         """
-        session_id = params.get("sessionId", 0)
-        if not self._ack_after_write:
-            await self._send_nowait("Page.screencastFrameAck", sessionId=session_id)
+        width, height = self.capture_size
+        loop = asyncio.get_running_loop()
+        legacy_params = message if isinstance(message, dict) else None
+        if not self._ack_after_write and legacy_params is not None:
+            await self._send_nowait(
+                "Page.screencastFrameAck", sessionId=legacy_params.get("sessionId", 0)
+            )
 
-        data = params.get("data", "")
-        ts = params.get("metadata", {}).get("timestamp", time.monotonic())
-        width, height = self._width, self._height
-
+        params: dict[str, Any] | None = legacy_params
+        rgba = None
+        fid = None
         try:
-            loop = asyncio.get_running_loop()
-            rgba = await loop.run_in_executor(None, decode_frame, data, width, height)
-            fid = self._buf.write(rgba)
+            params, rgba, error = await loop.run_in_executor(
+                None, parse_and_decode, message, width, height
+            )
+            if error is not None or rgba is None:
+                raise error or RuntimeError("decoder returned no image")
+            fid = self._commit(rgba, seq)
+            if fid is None:
+                rgba = None
         except Exception:
             log.exception("screencast frame dropped")
-            return
         finally:
-            if self._ack_after_write:
+            if self._ack_after_write and params is not None:
                 # In `finally` so a decode/write failure does not stall the
-                # stream permanently with no ack outstanding.
-                if self._min_screencast_interval:
-                    now = time.monotonic()
-                    wait = self._min_screencast_interval - (now - self._last_ack_at)
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-                    self._last_ack_at = time.monotonic()
-                with suppress(Exception):
-                    await self._send_nowait(
-                        "Page.screencastFrameAck", sessionId=session_id
-                    )
+                # stream with an ack outstanding.
+                await self._paced_ack(params.get("sessionId", 0))
 
-        frame = Frame(
-            data=rgba,
-            width=width,
-            height=height,
-            frame_id=fid,
-            timestamp=ts,
-        )
+        if rgba is None or fid is None or params is None:
+            return
+        ts = params.get("metadata", {}).get("timestamp", time.monotonic())
+        frame = Frame(data=rgba, width=width, height=height, frame_id=fid, timestamp=ts)
         await self._hooks.fire("frame", frame=frame)
+
+    def _commit(self, rgba: Any, seq: int) -> int | None:
+        """Write a decoded frame unless a newer one was written already."""
+        if seq < self._last_written_seq:
+            self._stale_dropped += 1
+            return None
+        fid = self._buf.write(rgba)
+        self._last_written_seq = seq
+        return fid
+
+    def _on_electron_announce(self, ring: int, slot: int, w: int, h: int) -> None:
+        """A frame is ready in the Electron ring (called on the loop, in order)."""
+        self._frame_seq += 1
+        self._fire_and_forget(self._on_electron_frame(ring, slot, w, h, self._frame_seq))
+
+    async def _on_electron_frame(self, ring: int, slot: int, w: int, h: int, seq: int) -> None:
+        """Copy one frame out of the ring, convert it, commit it."""
+        channel = self._electron
+        if channel is None:
+            return
+        width, height = self.capture_size
+
+        def convert() -> Any:
+            view = channel.view(ring, slot, w, h)
+            if view is None:
+                return None
+            rgba = bgra_premultiplied_to_rgba(view)
+            del view
+            if rgba.shape[:2] != (height, width):
+                rgba = resize_rgba(rgba, width, height)
+            return rgba
+
+        rgba = None
+        try:
+            rgba = await asyncio.get_running_loop().run_in_executor(None, convert)
+        except Exception:
+            log.exception("electron frame dropped")
+        finally:
+            channel.free(ring, slot)
+        if rgba is None:
+            return
+        fid = self._commit(rgba, seq)
+        if fid is None:
+            return
+        frame = Frame(data=rgba, width=width, height=height, frame_id=fid,
+                      timestamp=time.monotonic())
+        await self._hooks.fire("frame", frame=frame)
+
+    async def _paced_ack(self, session_id: Any) -> None:
+        """Acknowledge a frame, no sooner than the fps cap allows.
+
+        Each ack reserves the next slot (`_next_ack_at`) before sleeping,
+        so frames finishing together are spaced out rather than all
+        computing the same delay and acking at once — which is what let
+        several frames in flight exceed `screencast_max_fps`.
+        """
+        interval = self._min_screencast_interval
+        if interval:
+            now = time.monotonic()
+            slot = max(now, self._next_ack_at)
+            self._next_ack_at = slot + interval
+            if slot > now:
+                await asyncio.sleep(slot - now)
+        with suppress(Exception):
+            await self._send_nowait("Page.screencastFrameAck", sessionId=session_id)
 
     # ------------------------------------------------------------------
     # Navigation & page control
@@ -781,19 +1113,12 @@ class BrowserBridge:
         background task. That is warned about here rather than
         discovered as a stream that silently stopped.
         """
-        buf_w = getattr(self._buf, "width", width)
-        buf_h = getattr(self._buf, "height", height)
-        if (width, height) != (buf_w, buf_h):
-            log.warning(
-                "set_viewport(%d, %d) does not match the FrameBuffer (%dx%d); "
-                "frames will be resampled to the buffer's size on decode.",
-                width,
-                height,
-                buf_w,
-                buf_h,
-            )
         self._width = width
         self._height = height
+        self._warn_if_buffer_mismatch()
+        if self._electron is not None:
+            self._electron.resize(*self.capture_size, self._capture_scale)
+            return
         await self._send(
             "Emulation.setDeviceMetricsOverride",
             width=width,
@@ -1219,6 +1544,45 @@ class BrowserBridge:
     @property
     def buffer(self) -> FrameBuffer:
         return self._buf
+
+    @property
+    def capture_size(self) -> tuple[int, int]:
+        """Size of the frames written to the buffer: viewport x capture_scale."""
+        return self.capture_size_for(self._width, self._height, self._capture_scale)
+
+    @staticmethod
+    def capture_size_for(width: int, height: int, capture_scale: float) -> tuple[int, int]:
+        """Frame size for a viewport and capture_scale, e.g. to size a FrameBuffer
+        before the bridge exists."""
+        return max(1, round(width * capture_scale)), max(1, round(height * capture_scale))
+
+    def _warn_if_buffer_mismatch(self) -> None:
+        """A FrameBuffer that does not match the frames costs a resize per frame."""
+        cw, ch = self.capture_size
+        bw = getattr(self._buf, "width", cw)
+        bh = getattr(self._buf, "height", ch)
+        if (bw, bh) != (cw, ch):
+            log.warning(
+                "frames are %dx%d (viewport %dx%d, capture_scale %g) but the "
+                "FrameBuffer is %dx%d; every frame will be resampled on decode, "
+                "which is slow. Size the buffer to bridge.capture_size.",
+                cw, ch, self._width, self._height, self._capture_scale, bw, bh,
+            )
+
+    @property
+    def browser_pid(self) -> int | None:
+        """PID of the Chrome process, or None before start()."""
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def gpu_renderer(self) -> str | None:
+        """The hardware renderer Chrome uses, or None when it renders in software."""
+        return self._gpu_renderer
+
+    @property
+    def stale_frames_dropped(self) -> int:
+        """Frames decoded after a newer one was written, and therefore discarded."""
+        return self._stale_dropped
 
     async def frames(self) -> AsyncIterator[Frame]:
         """Async iterator of frames as they arrive from the screencast."""

@@ -20,6 +20,8 @@ bisected without editing or reverting code:
                                  example that does not expose the
                                  constructor flag can still be A/B'd
                                  without editing it.
+    WBB_LEGACY_NO_OPENCV=1       never use OpenCV (PNG decode and
+                                 premultiply fall back to Pillow/numpy)
 
 Read once at import. These exist to answer "which change did it", not
 as a supported configuration surface — every one of them turns a fix
@@ -41,6 +43,7 @@ LEGACY_EXPOSE = _flag("WBB_LEGACY_EXPOSE")
 LEGACY_ACK = _flag("WBB_LEGACY_ACK")
 LEGACY_PARK = _flag("WBB_LEGACY_PARK")
 LEGACY_PREMULTIPLY = _flag("WBB_LEGACY_PREMULTIPLY")
+LEGACY_NO_OPENCV = _flag("WBB_LEGACY_NO_OPENCV")
 
 
 def active() -> list[str]:
@@ -54,6 +57,7 @@ def active() -> list[str]:
             ("WBB_LEGACY_ACK", LEGACY_ACK),
             ("WBB_LEGACY_PARK", LEGACY_PARK),
             ("WBB_LEGACY_PREMULTIPLY", LEGACY_PREMULTIPLY),
+            ("WBB_LEGACY_NO_OPENCV", LEGACY_NO_OPENCV),
         )
         if v
     ]

@@ -70,6 +70,7 @@ from sdl2 import syswm
 from .. import _compat
 from . import _win32
 from . import alpha as _alpha
+from .geometry import scaled_size
 from .placement import NativeHandle
 from .window_type import WindowType, apply_gamescope_overlay, apply_window_type, needs_pre_map
 
@@ -271,11 +272,20 @@ class SDLWindow:
         gamescope_overlay: bool = False,
         x11_display_name: str | None = None,
         position: tuple[int, int] | None = None,
+        vsync: bool = False,
+        scale: float = 1.0,
     ) -> None:
         # close() runs on a half-built window if construction fails, so
         # every resource it releases exists from the start.
         self.window = None
         self.renderer = None
+        # SDL_RENDERER_PRESENTVSYNC makes SDL_RenderPresent wait for the
+        # vblank: measured 8-10 ms on a 60 Hz monitor, spent blocking the
+        # asyncio loop this window runs on. A compositor already syncs
+        # windows to the screen, so it is off unless asked for.
+        self._present_flags = sdl2.SDL_RENDERER_PRESENTVSYNC if vsync else 0
+        # Window size = frame size x scale; the GPU stretches the texture.
+        self._scale = scale
         self._layered: _win32.LayeredPresenter | None = None
         self._texture: ctypes.c_void_p | None = None
 
@@ -409,6 +419,8 @@ class SDLWindow:
             #: Sub-rectangle of the texture actually in use, or None when the
             #: frame fills it exactly.
             self._src_rect: sdl2.SDL_Rect | None = None
+            # The rect currently locked by lock_frame(), or None.
+            self._locked: sdl2.SDL_Rect | None = None
             self._mouse = MouseState()
         except BaseException:
             # Anything that raises after SDL_CreateWindow (renderer creation,
@@ -435,7 +447,7 @@ class SDLWindow:
 
         log.warning("alpha=True requested but unavailable; frames will render opaque.")
         self.renderer = sdl2.SDL_CreateRenderer(
-            self.window, -1, sdl2.SDL_RENDERER_ACCELERATED | sdl2.SDL_RENDERER_PRESENTVSYNC
+            self.window, -1, sdl2.SDL_RENDERER_ACCELERATED | self._present_flags
         ) or sdl2.SDL_CreateRenderer(self.window, -1, 0)
         if not self.renderer:
             raise RuntimeError(
@@ -550,7 +562,7 @@ class SDLWindow:
         renderer_flags = (
             sdl2.SDL_RENDERER_SOFTWARE
             if force_software
-            else sdl2.SDL_RENDERER_ACCELERATED | sdl2.SDL_RENDERER_PRESENTVSYNC
+            else sdl2.SDL_RENDERER_ACCELERATED | self._present_flags
         )
         if force_software:
             # SDL_RENDER_DRIVER is process-global and read on every
@@ -587,52 +599,19 @@ class SDLWindow:
         # rather than SDL's default draw colour.
         _alpha.configure_renderer(self.renderer, alpha)
 
-    def push_frame(self, arr: np.ndarray) -> bool:
+    def _ensure_texture(self, w: int, h: int) -> bool:
+        """Make the texture big enough for a w x h frame; resize the window.
+
+        The texture is grow-only, and only the used sub-rectangle is
+        uploaded and blitted. A window that resizes every frame used to
+        destroy and recreate its texture every frame — a GPU allocation
+        plus a driver round-trip per frame, which is what makes a
+        continuously resizing window stutter. Now the texture is
+        reallocated only when the frame grows past the largest size seen
+        so far, which converges after a second or two.
+
+        Returns whether the frame size changed.
         """
-        Upload one H×W×4 uint8 RGBA frame and present it. Re-creates
-        the streaming texture if the frame's dimensions changed since
-        the last call (mirrors the old GTK4 client's
-        ``_FrameTexturePaintable.set_texture`` resize handling — same
-        "filters can change output size between frames" contract from
-        ``DisplayClient``'s docstring).
-
-        Upload path
-        -----------
-        Uses ``SDL_LockTexture`` to obtain a pointer into the texture's
-        own staging memory and writes the frame rows directly into it,
-        rather than ``SDL_UpdateTexture`` (which copies from a source
-        buffer the driver doesn't own). This removes one CPU-side copy
-        per frame on the streaming-texture path LockTexture exists for.
-
-        Contiguity
-        ----------
-        Only calls ``ascontiguousarray`` when the incoming array is
-        *not* already C-contiguous. The common cases — a frame straight
-        out of shared memory, or the output of a LUT color filter — are
-        already contiguous, so the guard is a no-op flag check rather
-        than a silent 3.6 MB re-materialisation every frame. Zero-copy
-        filters that return a non-contiguous view (``crop``/``flip``)
-        still get the one copy they genuinely need.
-        """
-        if self._layered is not None:
-            # The swizzle into the DIB reads strided views, so no
-            # contiguity copy is needed on this path.
-            resized = self._layered.present(arr)
-            if resized:
-                self._tex_size = self._layered.size
-            return resized
-
-        if arr.dtype != np.uint8 or not arr.flags["C_CONTIGUOUS"]:
-            arr = np.ascontiguousarray(arr, dtype=np.uint8)
-        h, w = arr.shape[0], arr.shape[1]
-
-        # The texture is grow-only, and only the used sub-rectangle is
-        # uploaded and blitted. A window that resizes every frame used to
-        # destroy and recreate its texture every frame — a GPU allocation
-        # plus a driver round-trip per frame, which is what makes a
-        # continuously resizing window stutter. Now the texture is
-        # reallocated only when the frame grows past the largest size
-        # seen so far, which converges after a second or two.
         cap_w, cap_h = self._tex_capacity
         if self._texture is None or w > cap_w or h > cap_h:
             if self._texture:
@@ -650,64 +629,110 @@ class SDLWindow:
                     f"SDL_CreateTexture failed: {sdl2.SDL_GetError().decode(errors='replace')}"
                 )
             _alpha.configure_texture(self._texture)
+            if self._scale != 1.0:
+                # Linear filtering when stretched; SDL's default is nearest.
+                sdl2.SDL_SetTextureScaleMode(self._texture, sdl2.SDL_ScaleModeLinear)
             self._tex_capacity = (cap_w, cap_h)
 
         resized = (w, h) != self._tex_size
         if resized:
             self._tex_size = (w, h)
-            sdl2.SDL_SetWindowSize(self.window, w, h)
+            sdl2.SDL_SetWindowSize(self.window, *self.scaled_size(w, h))
+        return resized
 
-        src_pitch = w * 4
+    def scaled_size(self, w: int, h: int) -> tuple[int, int]:
+        """Window size for a w x h frame."""
+        return scaled_size(w, h, self._scale)
 
-        if (w, h) != self._tex_capacity:
-            # Partial upload into a larger texture. One SDL call rather
-            # than the lock/rowloop below, which would have to honour the
-            # texture's pitch across h rows from Python.
-            rect = sdl2.SDL_Rect(0, 0, w, h)
-            sdl2.SDL_UpdateTexture(
-                self._texture, rect, arr.ctypes.data_as(ctypes.c_void_p), src_pitch
-            )
-            src = sdl2.SDL_Rect(0, 0, w, h)
-            sdl2.SDL_RenderClear(self.renderer)
-            sdl2.SDL_RenderCopy(self.renderer, self._texture, src, None)
-            sdl2.SDL_RenderPresent(self.renderer)
-            self._src_rect = src
-            return resized
+    def lock_frame(self, w: int, h: int) -> tuple[np.ndarray, bool] | None:
+        """Lock the texture for a w x h frame and return its pixel memory.
 
-        self._src_rect = None
+        Returns `(view, resized)`: `view` is a writable h x w x 4 uint8
+        array over the texture's own staging memory (rows may be padded
+        to the texture pitch). Fill it — from any thread; it is plain
+        memory until the unlock — then call `unlock_and_present()` on this
+        window's thread. Writing the final pixels straight into the
+        texture saves the full-frame copy `push_frame` makes, and lets
+        that work run off the event loop.
 
+        Returns None when this window cannot do this (the Win32 layered
+        path) or the lock fails; use `push_frame` then.
+        The view must not be touched after `unlock_and_present()`.
+        """
+        if self._layered is not None or self._locked is not None:
+            return None
+        resized = self._ensure_texture(w, h)
+        rect = sdl2.SDL_Rect(0, 0, w, h)
         pixels_ptr = ctypes.c_void_p()
         pitch = ctypes.c_int()
-        locked = sdl2.SDL_LockTexture(
-            self._texture, None, ctypes.byref(pixels_ptr), ctypes.byref(pitch)
+        if sdl2.SDL_LockTexture(
+            self._texture, rect, ctypes.byref(pixels_ptr), ctypes.byref(pitch)
+        ) != 0 or not pixels_ptr.value:
+            return None
+        span = pitch.value * (h - 1) + w * 4
+        raw = (ctypes.c_uint8 * span).from_address(pixels_ptr.value)
+        view = np.lib.stride_tricks.as_strided(
+            np.frombuffer(memoryview(raw).cast("B"), dtype=np.uint8),
+            shape=(h, w, 4),
+            strides=(pitch.value, 4, 1),
+            writeable=True,
         )
-        if locked != 0:
-            # Lock failed (driver quirk) — fall back to UpdateTexture
-            # rather than dropping the frame.
-            ptr = arr.ctypes.data_as(ctypes.c_void_p)
-            sdl2.SDL_UpdateTexture(self._texture, None, ptr, src_pitch)
-        else:
-            dst_pitch = pitch.value
-            src_addr = arr.ctypes.data
-            if dst_pitch == src_pitch:
-                # Tightly packed: one contiguous copy of the whole frame.
-                ctypes.memmove(pixels_ptr, ctypes.c_void_p(src_addr), src_pitch * h)
-            else:
-                # Padded destination rows: copy row by row honouring the
-                # texture's own pitch.
-                dst_base = pixels_ptr.value
-                assert dst_base is not None  # set by the successful lock
-                for y in range(h):
-                    ctypes.memmove(
-                        ctypes.c_void_p(dst_base + y * dst_pitch),
-                        ctypes.c_void_p(src_addr + y * src_pitch),
-                        src_pitch,
-                    )
-            sdl2.SDL_UnlockTexture(self._texture)
+        self._locked = rect
+        return view, resized
 
+    def unlock_and_present(self) -> None:
+        """Upload the frame written into `lock_frame`'s view and present it."""
+        rect = self._locked
+        if rect is None:
+            return
+        self._locked = None
+        sdl2.SDL_UnlockTexture(self._texture)
+        full = (rect.w, rect.h) == self._tex_capacity
+        self._src_rect = None if full else sdl2.SDL_Rect(0, 0, rect.w, rect.h)
         sdl2.SDL_RenderClear(self.renderer)
-        sdl2.SDL_RenderCopy(self.renderer, self._texture, None, None)
+        sdl2.SDL_RenderCopy(self.renderer, self._texture, self._src_rect, None)
         sdl2.SDL_RenderPresent(self.renderer)
+
+    def push_frame(self, arr: np.ndarray) -> bool:
+        """
+        Upload one H×W×4 uint8 RGBA frame and present it, on this thread.
+        Re-creates the streaming texture if the frame grew (see
+        ``_ensure_texture``). Returns whether the frame size changed.
+
+        ``lock_frame``/``unlock_and_present`` do the same without the
+        extra copy and let the copy run elsewhere; this is the simple
+        path, and the only one on the Win32 layered window.
+        """
+        if self._layered is not None:
+            # The swizzle into the DIB reads strided views, so no
+            # contiguity copy is needed on this path.
+            resized = self._layered.present(arr)
+            if resized:
+                self._tex_size = self._layered.size
+            return resized
+
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        locked = self.lock_frame(w, h)
+        if locked is None:
+            # Lock failed (driver quirk): upload through SDL instead of
+            # dropping the frame.
+            resized = self._ensure_texture(w, h)
+            if arr.dtype != np.uint8 or not arr.flags["C_CONTIGUOUS"]:
+                arr = np.ascontiguousarray(arr, dtype=np.uint8)
+            rect = sdl2.SDL_Rect(0, 0, w, h)
+            sdl2.SDL_UpdateTexture(
+                self._texture, rect, arr.ctypes.data_as(ctypes.c_void_p), w * 4
+            )
+            full = (w, h) == self._tex_capacity
+            self._src_rect = None if full else sdl2.SDL_Rect(0, 0, w, h)
+            sdl2.SDL_RenderClear(self.renderer)
+            sdl2.SDL_RenderCopy(self.renderer, self._texture, self._src_rect, None)
+            sdl2.SDL_RenderPresent(self.renderer)
+            return resized
+        view, resized = locked
+        np.copyto(view, arr, casting="unsafe")
+        del view
+        self.unlock_and_present()
         return resized
 
     def present_again(self) -> None:
@@ -722,7 +747,7 @@ class SDLWindow:
         if self._layered is not None:
             self._layered.present_again()
             return
-        if not self._texture:
+        if not self._texture or self._locked is not None:
             return
         sdl2.SDL_RenderClear(self.renderer)
         sdl2.SDL_RenderCopy(self.renderer, self._texture, self._src_rect, None)

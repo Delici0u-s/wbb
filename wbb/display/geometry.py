@@ -58,3 +58,8 @@ def anchored_origin(
     if anchor is Anchor.CENTER:
         return (x - dw // 2, y - dh // 2)
     return (x, y)
+
+
+def scaled_size(w: int, h: int, scale: float) -> tuple[int, int]:
+    """Window size for a w x h frame shown at `scale` (at least 1x1)."""
+    return max(1, round(w * scale)), max(1, round(h * scale))

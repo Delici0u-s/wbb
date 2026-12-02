@@ -50,11 +50,17 @@ all = [
     "PyGObject>=3.50; sys_platform != 'win32' and sys_platform != 'darwin'",
     "python-xlib>=0.33; sys_platform != 'win32' and sys_platform != 'darwin'",
     "PyTurboJPEG>=1.7",
+    "opencv-python-headless>=4.8",
 ]
 
 # --- Other optionals -----------------------------------------------------
 fast-jpeg = ["PyTurboJPEG>=1.7"]
-dev = ["pytest", "mypy", "ruff"]
+# OpenCV for the transparency path: parallel PNG decode and a SIMD alpha
+# premultiply (~25x faster than numpy). If you already have opencv-python
+# (the GUI build) installed, it provides the same `cv2`; skip this extra
+# rather than installing both, which overwrite each other.
+fast-alpha = ["opencv-python-headless>=4.8"]
+dev = ["pytest", "mypy", "ruff", "psutil"]
 
 # NOTE: gtk4-layer-shell (the old DisplayClient's layer_shell=True /
 # corner-pinned Wayland window mode) is a system library with its own
@@ -71,6 +77,10 @@ version = { attr = "wbb.__version__" }
 where = ["."]
 include = ["wbb*"]
 
+[tool.setuptools.package-data]
+# The Electron backend's main-process script, run by the downloaded Electron.
+wbb = ["electron/*.js"]
+
 [tool.ruff]
 line-length = 100
 
@@ -83,7 +93,11 @@ ignore = ["BLE001", "S110"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "tests"]
-markers = ["display: needs an X11 display, PySDL2 and python-xlib (skipped otherwise)"]
+markers = [
+    "display: needs an X11 display, PySDL2 and python-xlib (skipped otherwise)",
+    "chrome: starts a real Chrome/Chromium (skipped when none is found)",
+    "electron: starts Electron (skipped unless already installed; tests never download it)",
+]
 
 [tool.mypy]
 python_version = "3.10"

@@ -34,6 +34,8 @@ from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 
+from wbb._opencv import cv2
+
 Filter = Callable[[np.ndarray], np.ndarray]
 Rect = tuple[int, int, int, int]
 
@@ -83,15 +85,19 @@ def premultiply(frame: np.ndarray) -> np.ndarray:
 def _premultiply_inplace(out: np.ndarray) -> None:
     """Premultiply `out` in place. `out` must be a writeable uint8 RGBA array.
 
-    Measured at 1280x720: ~8 ms, or ~0.5 ms for a typical 420x200
-    overlay. Fully opaque frames short-circuit on a min() reduction, so
-    enabling alpha and then not using it costs almost nothing. The
-    uint16 workspace is cached for the last frame shape, so this is
+    With OpenCV (`wbb[fast-alpha]`) this is one SIMD `cvtColor` pass,
+    bit-identical to the numpy path below: ~1 ms at 2560x1440 instead of
+    ~25 ms. Fully opaque frames short-circuit on a min() reduction, so
+    enabling alpha and then not using it costs almost nothing. The numpy
+    path's uint16 workspace is cached for the last frame shape, so it is
     allocation-free once the size settles.
     """
     alpha = out[..., 3]
     if int(alpha.min()) == 255:
         return  # nothing to scale
+
+    if _cv2_premultiply(out, out):
+        return
 
     work = _PM_WORKSPACE.get(out.shape)
     if work is None:
@@ -108,6 +114,35 @@ def _premultiply_inplace(out: np.ndarray) -> None:
     work //= 255
     np.copyto(out, work, casting="unsafe")
     out[..., 3] = keep
+
+
+def _cv2_premultiply(src: np.ndarray, dst: np.ndarray) -> bool:
+    """Premultiply `src` into `dst` with OpenCV; False if it could not.
+
+    `dst` may have padded rows (a texture's pitch) as long as each row's
+    pixels are packed. OpenCV silently allocates a new array instead of
+    writing into one it cannot use, so the result is checked to be `dst`.
+    """
+    if cv2 is None or dst.strides[1:] != (4, 1) or src.shape != dst.shape:
+        return False
+    result = cv2.cvtColor(src, cv2.COLOR_RGBA2mRGBA, dst=dst)
+    return bool(np.shares_memory(result, dst))
+
+
+def _premultiply_into(src: np.ndarray, dst: np.ndarray) -> None:
+    """Write `src` premultiplied into `dst` (both uint8 RGBA, same shape).
+
+    One pass from source to destination, so a caller that needs the
+    result somewhere else (a texture's memory) avoids an extra copy.
+    `src` is not modified.
+    """
+    if int(src[..., 3].min()) == 255:
+        np.copyto(dst, src)
+        return
+    if _cv2_premultiply(src, dst):
+        return
+    np.copyto(dst, src)
+    _premultiply_inplace(dst)
 
 
 #: Workspace for _premultiply_inplace, keyed by frame shape. Holds one
