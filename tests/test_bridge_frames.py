@@ -97,8 +97,10 @@ def test_decode_error_still_acks(monkeypatch, buf) -> None:
     assert buf.read().frame_id == 0
 
 
-#: How early asyncio may run a timer (its loop clock resolution, generously).
-_TIMER_EARLY = 0.005
+#: How early an ack may look: asyncio may run a timer a little early, and
+#: both timestamps are rounded to the monotonic clock's tick (15.6 ms on
+#: Windows, nanoseconds on Linux), so the tolerance comes from the clock.
+_TIMER_EARLY = 0.005 + 2 * time.get_clock_info("monotonic").resolution
 
 
 @pytest.mark.parametrize("frames", [2, 5])
