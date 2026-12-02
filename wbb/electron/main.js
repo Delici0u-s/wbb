@@ -34,11 +34,44 @@ if (!arg) {
 }
 const cfg = JSON.parse(arg.slice(PREFIX.length));
 
-if (!cfg.gpu) app.disableHardwareAcceleration();
 // Keep running with no visible window; quit when Python disconnects.
 app.on('window-all-closed', () => {});
 
+// Present as the Chrome it is: drop the "Electron/x" and app-name tokens
+// that make some sites (Google sign-in, for one) refuse the page.
+function plainUserAgent(ua) {
+  const own = new Set(['Electron', app.getName()]);
+  return ua
+    .split(' ')
+    .filter((token) => !own.has(token.split('/')[0]))
+    .join(' ');
+}
+
+// Pages must never show anything or wait for a person, as in headless
+// Chrome (where wbb answers dialogs over the DevTools protocol):
+// alert() returns at once, confirm() is false, prompt() is null (with
+// dialogs enabled, Electron would try to show a native one and, offscreen
+// with no display, crash); "leave this page?" never blocks a navigation;
+// and window.open() makes another invisible offscreen page, not a window.
+const PAGE_PREFERENCES = { disableDialogs: true };
+
+function keepInvisible(contents) {
+  contents.on('will-prevent-unload', (event) => event.preventDefault());
+  contents.setWindowOpenHandler(() => ({
+    action: 'allow',
+    overrideBrowserWindowOptions: {
+      show: false,
+      frame: false,
+      webPreferences: { offscreen: true, ...PAGE_PREFERENCES },
+    },
+  }));
+  contents.on('did-create-window', (child) => keepInvisible(child.webContents));
+}
+
 app.whenReady().then(() => {
+  app.userAgentFallback = plainUserAgent(app.userAgentFallback);
+  // macOS: a background app (no Dock icon, no menu bar, never takes focus).
+  if (process.platform === 'darwin') app.setActivationPolicy('accessory');
   const win = new BrowserWindow({
     width: cfg.width,
     height: cfg.height,
@@ -51,9 +84,11 @@ app.whenReady().then(() => {
       offscreen: true,
       backgroundThrottling: false,
       zoomFactor: cfg.zoom,
+      ...PAGE_PREFERENCES,
     },
   });
   const wc = win.webContents;
+  keepInvisible(wc);
   let zoom = cfg.zoom;
   // A BrowserWindow is clamped to the screen at creation; setSize after
   // creation (with enableLargerThanScreen) gives the exact size.

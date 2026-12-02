@@ -18,6 +18,7 @@ from wbb.electron._fetch import (
     cache_dir,
     ensure_electron,
     installed_binary,
+    supported,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "cache_dir",
     "ensure_electron",
     "installed_binary",
+    "supported",
 ]

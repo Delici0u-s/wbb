@@ -54,8 +54,22 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         )
     for item in items:
         for marker, skip in skips.items():
-            if marker in item.keywords:
+            if item.get_closest_marker(marker):
                 item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _backend_under_test(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Tests marked `chrome` test Chrome even where Electron is installed
+    (backend="auto" would pick Electron there), and no test inherits what
+    "auto" learned in an earlier one."""
+    from wbb import browser
+
+    monkeypatch.setattr(browser._AutoState, "electron_failure", None)
+    monkeypatch.setattr(browser._AutoState, "hinted", False)
+    monkeypatch.setattr(browser._AutoState, "electron_software", False)
+    if request.node.get_closest_marker("chrome"):
+        monkeypatch.setenv(browser.BACKEND_ENV, "chrome")
 
 
 @pytest.fixture

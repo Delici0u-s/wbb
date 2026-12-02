@@ -23,7 +23,7 @@ what happened before.
 from typing import TYPE_CHECKING, Any
 
 from wbb import filters
-from wbb.browser import BrowserBridge
+from wbb.browser import BrowserBridge, BrowserExited
 from wbb.buffer import FrameBuffer
 from wbb.frame import Frame
 from wbb.pool import BrowserPool
@@ -68,6 +68,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "Anchor",
     "BrowserBridge",
+    "BrowserExited",
     "BrowserPool",
     "DisplayClient",
     "Frame",

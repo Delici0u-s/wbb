@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import logging
 import mmap
+import os
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -32,15 +33,42 @@ _SHM_DIR = Path("/dev/shm")
 FrameCallback = Callable[[int, int, int, int], None]
 
 
+def _ring_dirs() -> list[Path]:
+    """Candidate directories for ring files, best first."""
+    dirs = [_SHM_DIR] if _SHM_DIR.is_dir() else []
+    return [*dirs, Path(tempfile.gettempdir())]
+
+
+def _create_ring_file(name: str, size: int) -> Path:
+    """Create a ring file of `size` bytes with its space reserved.
+
+    Reserving (posix_fallocate) makes a full /dev/shm (64 MB in a default
+    Docker container) fail here, where the next directory can be tried,
+    instead of as a crash on some later frame write.
+    """
+    errors: list[str] = []
+    for base in _ring_dirs():
+        path = base / name
+        try:
+            with path.open("wb") as fh:
+                fh.truncate(size)
+                if hasattr(os, "posix_fallocate"):
+                    os.posix_fallocate(fh.fileno(), 0, size)
+        except OSError as exc:
+            errors.append(f"{base}: {exc}")
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        return path
+    raise OSError(f"no room for a {size}-byte frame ring ({'; '.join(errors)})")
+
+
 class _Ring:
     def __init__(self, ring_id: int, slots: int, slot_bytes: int) -> None:
-        base = _SHM_DIR if _SHM_DIR.is_dir() else Path(tempfile.gettempdir())
         self.id = ring_id
         self.slot_bytes = slot_bytes
-        self.path = base / f"wbb_electron_{uuid.uuid4().hex[:12]}_{ring_id}"
         size = max(1, slots * slot_bytes)
-        with self.path.open("wb") as fh:
-            fh.truncate(size)
+        self.path = _create_ring_file(f"wbb_electron_{uuid.uuid4().hex[:12]}_{ring_id}", size)
         self._file = self.path.open("r+b")
         self.map: mmap.mmap | None = mmap.mmap(self._file.fileno(), size)
 
@@ -149,8 +177,8 @@ class FrameChannel:
 
 
 def ring_dir() -> str:
-    """Directory ring files are created in (for diagnostics)."""
-    return str(_SHM_DIR if _SHM_DIR.is_dir() else tempfile.gettempdir())
+    """Directory ring files are created in first (for diagnostics)."""
+    return str(_ring_dirs()[0])
 
 
 __all__ = ["FrameChannel", "ring_dir"]

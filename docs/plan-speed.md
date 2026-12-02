@@ -97,14 +97,14 @@ path (Phase 5).
 
 ## Next phases
 
-### Phase 1: frames in flight — decided
+### Phase 1: frames in flight (decided)
 
 `screencast_frames_in_flight=6` gives +16 fps (JPEG) and +17 fps (PNG) at 1440p
 for ~1.5 more Chrome cores, and changes nothing at 720p (Chrome only sends what
 the page draws). Decided 2026-11-25: it stays opt-in and the default stays
 Chrome's 3, because CPU use is already high and should not grow by default.
 
-### Phase 2: upload and present off the event loop — done
+### Phase 2: upload and present off the event loop (done)
 
 Measured first: the vsync wait was the real blocker on a 60 Hz monitor
 (`SDL_RenderPresent` 8–10 ms on the loop), then the copy into the texture
@@ -119,7 +119,7 @@ Measured first: the vsync wait was the real blocker on a 60 Hz monitor
 - Display alone at 2560×1440: 84 → 148 fps with alpha, 173 → 174 without;
   loop lag p95 10–13 ms → 1.7 ms.
 
-### Phase 3: capture scale — done
+### Phase 3: capture scale (done)
 
 `BrowserBridge(capture_scale=0.5)` lays the page out at full size but captures
 frames at half size (`maxWidth`/`maxHeight`; Chrome delivers exactly the
@@ -150,7 +150,7 @@ soft edges become hard, which is why it is opt-in. Tested and rejected: an SVG
 filter that puts an alpha matte below the page in the same JPEG (correct alpha,
 but the frame is twice as tall, so no faster than PNG at 1440p).
 
-### Phase 5: above 60 fps — Electron backend — done
+### Phase 5: above 60 fps with an Electron backend (done)
 
 `BrowserBridge(backend="electron")`. Decided 2026-11-25: worth it only if
 installing stays "pip install and run"; an automatic, opt-in download of Electron
@@ -174,11 +174,58 @@ on first use (like Playwright's browsers) was accepted.
   off): 1280×720 127–147 fps / 1.5; 2560×1440 page at `capture_scale=0.5`
   129–143 fps / 1.6. Results: `benchmarks/results/electron_*.jsonl`.
 - **Limits:** at full 1440p, Electron's bitmap readback (`toBitmap`, ~9 ms on its
-  main thread) caps it at ~42 fps, below Chrome. Delivery is bursty, which is
+  main thread) caps it at ~42 fps (default Chrome: 24–35; Chrome with 6 frames
+  in flight: 41–51). Delivery is bursty, which is
   why the ring defaults to 6 slots. 180 fps was reached in a bare probe without
   the Python side, so there may be headroom in how frames are announced.
-- **Unverified:** macOS (archive extracted with `ditto`) and Windows (ring file
-  in the temp directory) were not run.
+- **Unverified locally:** macOS (archive extracted with `ditto`) and Windows
+  (ring file in the temp directory); covered by the CI matrix below.
+
+### Phase 5b: Electron by default when installed (done)
+
+At the default 30 fps cap Electron uses about a third of Chrome's CPU (720p
+JPEG: 0.26 vs 0.77 renderer cores; 1440p PNG with alpha: 0.84 vs 2.67, and
+Chrome only reached 24.9 fps there; `benchmarks/results/backends_30fps.jsonl`),
+so it is the better default wherever it runs. Decided 2026-12-02:
+
+- `backend="auto"` (the default): Electron if installed; else Chrome, with a
+  one-time tip on installing Electron (no surprise ~120 MB download); with no
+  Chrome either, Electron is downloaded. If Electron fails to start, Chrome is
+  used for the rest of the process and the reason is logged. `WBB_BACKEND`
+  pins "auto" per environment.
+- Works anywhere it can: launch failures carry the browser's own output and
+  every missing Linux library (via `ldd`); no GPU retry for a missing library;
+  launch timeout; `ELECTRON_RUN_AS_NODE` dropped from Electron's environment;
+  ring space reserved up front, falling back from a full `/dev/shm` to the temp
+  directory; `--disable-dev-shm-usage`; downloads with timeout, retries,
+  `ELECTRON_MIRROR`, certifi fallback, and plain errors for unwritable caches.
+- Without a GPU, Electron's plain software path (`--disable-gpu`) is the
+  cheapest renderer measured (720p, 30 fps: 0.37–0.43 cores; Chrome 1.21–1.73)
+  but its offscreen frames are always opaque (also with an explicitly
+  transparent window background). Transparent pages use SwiftShader
+  (`--use-angle=swiftshader`: alpha correct, 3.9–4.6 cores), so "auto" picks
+  Chrome for them once Electron has found no GPU
+  (`benchmarks/results/software_30fps.jsonl`).
+- Pages never wait for a person on either backend: dialogs answered (Chrome
+  over CDP; Electron `disableDialogs`, which otherwise crashed offscreen on
+  `alert()`), `beforeunload` never blocks, Electron popups are invisible
+  offscreen pages.
+- `BrowserPool` reuses a bridge only for the same launch options (size aside),
+  so a warm Electron is never handed to a `backend="chrome"` request.
+- Pages see a plain Chrome user agent on both backends (Electron's
+  `Electron/x` token and headless Chrome's `HeadlessChrome` both removed).
+- Verified in a bare `python:3.12-slim` container as root: missing libraries
+  are listed; with them installed Electron renders with no display; with a
+  48 MB `/dev/shm` a 1440p ring moves to the temp directory.
+- Not installed by `pip install wbb[all]`: no PyPI package carries Electron,
+  its zips (~121 MB) are over PyPI's 100 MB file limit, and wheels can't run a
+  download at install time. A companion `wbb-electron` package (xz, ~90 MB per
+  platform) would fit, but was turned down on 2026-12-02 as not worth
+  publishing ~540 MB per Electron update. Install stays
+  `python -m wbb.electron install`, or the download on first use.
+- CI (`.github/workflows/tests.yml`): Linux x64/arm64, macOS arm64, Windows
+  x64/arm64, with Electron installed the way users do; ARM Linux has no Chrome,
+  so it exercises "auto" picking Electron.
 
 ### Phase 6: hardware video decode (document only)
 
@@ -201,6 +248,8 @@ lowers Chrome's CPU but not the frame rate; driver-specific, so a README note.
 - Phase 4 (JPEG + alpha regions): still worth it? Capture scale and the Electron
   backend now cover most of what it was for.
 - Electron backend: close the gap between ~145 fps and the 180–190 fps a bare
-  probe reached; run it on macOS and Windows.
+  probe reached.
+- Electron's Chromium is pinned: bump `ELECTRON_VERSION` and `_SHA256` (from
+  the release's SHASUMS256.txt) with every wbb release.
 - `DisplayClient(window_size=...)` is documented as pinning the window size, but
   every frame resizes the window to the frame size (× `scale`). Worth a look.

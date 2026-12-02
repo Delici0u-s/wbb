@@ -408,6 +408,7 @@ async def run_case(
             display_cores = vres["display_cores"]
 
     gpu_renderer = getattr(br, "gpu_renderer", None)
+    backend = getattr(br, "backend", "chrome")  # wbb before backend= existed: Chrome
     await br.stop()
     buf.close()
     buf.unlink()
@@ -437,6 +438,7 @@ async def run_case(
         "chrome_cores": round(chrome_cores, 2),
         "python_cores": round(py_cores, 2),
         "display_cores": None if display_cores is None else round(display_cores, 2),
+        "backend": backend,
         "gpu_renderer": gpu_renderer,
         "bridge_options": parse_kv(args.bridge),
         "display_options": parse_kv(args.display),

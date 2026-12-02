@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
 import stat
 import sys
 import zipfile
@@ -236,11 +237,12 @@ def test_live_electron(shm_name, capture_scale) -> None:
 def test_live_electron_pool_pause_resume(shm_name) -> None:
     from wbb.pool import BrowserPool
 
+    options = {"backend": "electron", "screencast_max_fps": 0}
+
     async def main() -> tuple[int, int, int]:
         with FrameBuffer(shm_name, 64, 48) as fb:
             pool = BrowserPool(max_idle=1)
-            br = await pool.acquire(fb, width=64, height=48, backend="electron",
-                                    screencast_max_fps=0)
+            br = await pool.acquire(fb, width=64, height=48, **options)
             await br.navigate(_PAGE)
             await asyncio.sleep(1)
             await pool.release(br)  # pauses painting
@@ -248,7 +250,8 @@ def test_live_electron_pool_pause_resume(shm_name) -> None:
             paused_at = fb.read().frame_id
             await asyncio.sleep(0.5)
             still = fb.read().frame_id
-            br2 = await pool.acquire(fb, width=64, height=48)
+            br2 = await pool.acquire(fb, width=64, height=48, **options)
+            assert br2 is br  # the warm Electron was reused
             await br2.navigate(_PAGE)
             await asyncio.sleep(1)
             resumed = fb.read().frame_id
@@ -258,3 +261,75 @@ def test_live_electron_pool_pause_resume(shm_name) -> None:
     paused_at, still, resumed = asyncio.run(main())
     assert still == paused_at
     assert resumed > still
+
+
+@pytest.mark.electron
+def test_live_default_backend_is_electron_when_installed(shm_name, monkeypatch) -> None:
+    """With Electron installed, a plain BrowserBridge() renders with it and
+    the page sees an ordinary Chrome user agent."""
+    monkeypatch.delenv("WBB_BACKEND", raising=False)
+
+    async def main() -> tuple[str, int, str]:
+        with FrameBuffer(shm_name, 64, 48) as fb:
+            async with BrowserBridge(fb, width=64, height=48, screencast_max_fps=0) as br:
+                await br.navigate(_PAGE)
+                await asyncio.sleep(_LIVE_SECONDS)
+                return br.backend, fb.read().frame_id, await br.eval("navigator.userAgent")
+
+    backend, fid, ua = asyncio.run(main())
+    assert backend == "electron"
+    assert fid > 10
+    assert "Chrome/" in ua and "Electron" not in ua
+
+
+@pytest.mark.chrome
+def test_live_chrome_user_agent_is_not_headless(shm_name) -> None:
+    async def main() -> str:
+        with FrameBuffer(shm_name, 64, 48) as fb:
+            async with BrowserBridge(fb, width=64, height=48, backend="chrome") as br:
+                return str(await br.eval("navigator.userAgent"))
+
+    ua = asyncio.run(main())
+    assert "Chrome/" in ua and "HeadlessChrome" not in ua
+
+
+_DIALOGS_JS = """setTimeout(() => {
+  window.a = alert('hi'); window.c = confirm('ok?');
+  try { window.p = prompt('name?') } catch (e) { window.p = 'unsupported' }
+  window.done = 1 }, 10); 0"""
+_STAY_PAGE = (
+    "data:text/html,<script>onbeforeunload=e=>{e.preventDefault();e.returnValue='stay'}"
+    "</script><body style='margin:0'><button style='width:40px;height:40px'>x</button>"
+)
+
+
+@pytest.mark.parametrize(
+    "backend,prompt_result",
+    [
+        pytest.param("chrome", None, marks=pytest.mark.chrome),
+        pytest.param("electron", "unsupported", marks=pytest.mark.electron),
+    ],
+)
+def test_live_pages_never_wait_for_a_person(shm_name, backend, prompt_result) -> None:
+    """Dialogs are answered and "leave this page?" never blocks navigate(),
+    identically on both backends (Electron has no prompt() at all)."""
+
+    async def main() -> tuple[object, ...]:
+        with FrameBuffer(shm_name, 64, 48) as fb:
+            async with BrowserBridge(fb, width=64, height=48, backend=backend) as br:
+                await br.eval(_DIALOGS_JS)
+                await asyncio.sleep(0.5)
+                dialogs = await asyncio.wait_for(
+                    br.eval("JSON.stringify([window.done, window.a, window.c, window.p])"), 5
+                )
+                await br.navigate(_STAY_PAGE)
+                await asyncio.sleep(0.5)
+                await br.click(5, 5)  # user activation: beforeunload is honoured
+                await br.navigate("data:text/html,left")
+                await asyncio.sleep(1)
+                left = await asyncio.wait_for(br.eval("document.body.textContent"), 5)
+                return dialogs, left
+
+    dialogs, left = asyncio.run(main())
+    assert json.loads(str(dialogs)) == [1, None, False, prompt_result]
+    assert left == "left"

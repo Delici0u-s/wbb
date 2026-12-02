@@ -222,3 +222,6 @@ test
 t
 output.txt
 Code/
+
+# Electron cache used by CI (WBB_CACHE_DIR)
+.wbb-cache/

@@ -1,11 +1,18 @@
 """
-BrowserBridge — owns the headless Chrome process and its CDP connection.
+BrowserBridge — owns the browser process (headless Chrome or offscreen
+Electron, see ``backend``) and its CDP connection.
 
 Frame acquisition model
 -----------------------
 Chrome's ``Page.startScreencast`` pushes JPEG frames over the CDP
 WebSocket as they are rendered — no polling, no screenshot RPC round-
 trips. Each push is decoded to RGBA and written into the FrameBuffer.
+Electron instead writes raw frames into a shared ring (wbb.electron);
+page control (navigate, eval, input, headers) is CDP for both.
+
+Pages never wait for a person on either backend: JS dialogs are answered
+(alert dismissed, confirm() false, prompt() null; Electron, which has no
+prompt(), throws there) and "leave this page?" never blocks navigate().
 
 Thread model
 ------------
@@ -214,6 +221,53 @@ def _gpu_args(platform: str = sys.platform) -> list[str]:
     return list(_GPU_ARGS_DEFAULT)
 
 
+_MISSING_LIBRARY = "error while loading shared libraries:"
+
+
+class BrowserExited(RuntimeError):
+    """The browser process exited before it was ready."""
+
+    def __init__(self, message: str, missing_libraries: list[str]) -> None:
+        super().__init__(message)
+        #: System libraries the browser could not load (empty if that was
+        #: not the reason). No retry helps until they are installed.
+        self.missing_libraries = missing_libraries
+
+
+def _missing_libraries(exe: str, output: list[str]) -> list[str]:
+    """Every library `exe` cannot load: all of them from ldd when it is
+    available (glibc systems), else the one the loader reported."""
+    reported = [
+        line.split(_MISSING_LIBRARY)[1].split(":")[0].strip()
+        for line in output
+        if _MISSING_LIBRARY in line
+    ]
+    ldd = shutil.which("ldd")
+    if not reported or ldd is None:
+        return reported
+    try:
+        out = subprocess.run([ldd, exe], capture_output=True, text=True, check=False).stdout
+    except OSError:
+        return reported
+    found = [line.split("=>")[0].strip() for line in out.splitlines() if "not found" in line]
+    return found or reported
+
+
+def _launch_failure(name: str, exe: str, code: int, output: list[str]) -> BrowserExited:
+    """Why the browser exited before it was ready, in the user's terms."""
+    msg = f"{name} exited (code {code}) before it was ready"
+    missing = _missing_libraries(exe, output)
+    if missing:
+        msg += (
+            f": missing system libraries {', '.join(missing)}. Install them with "
+            "the system's package manager"
+            + (", or use backend='chrome'" if name == "Electron" else "")
+        )
+    if output:
+        msg += ". Its output:\n  " + "\n  ".join(output)
+    return BrowserExited(msg, missing)
+
+
 def _is_software_renderer(renderer: str | None) -> bool:
     if not renderer:
         return True
@@ -226,7 +280,10 @@ def _is_software_renderer(renderer: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 #: Values accepted for BrowserBridge(backend=...).
-BACKENDS = ("chrome", "electron")
+BACKENDS = ("auto", "chrome", "electron")
+#: Environment variable that decides what backend="auto" means for the
+#: whole process ("chrome" or "electron"), without touching the code.
+BACKEND_ENV = "WBB_BACKEND"
 
 #: The Electron backend's main-process script (shipped with wbb).
 _ELECTRON_MAIN = Path(__file__).resolve().parent / "electron" / "main.js"
@@ -239,6 +296,104 @@ _ELECTRON_MAX_FPS = 240
 _DEFAULT_ELECTRON_SLOTS = 6
 #: How long Electron may take to connect its frame socket after launch.
 _ELECTRON_CONNECT_TIMEOUT = 10.0
+#: Electron without a GPU. Its plain software path (--disable-gpu) is the
+#: cheapest renderer measured (720p at 30 fps: ~0.4 cores, Chrome's 1.2–1.7)
+#: but its offscreen frames are always opaque. Transparent pages therefore
+#: use the GPU pipeline drawn by SwiftShader instead: correct alpha, but
+#: ~4 cores, which is why backend="auto" prefers Chrome for transparent
+#: pages on a machine without a GPU. WebGL is off on both, as in headless
+#: Chrome without a GPU.
+_ELECTRON_SOFTWARE_ARGS = ["--disable-gpu"]
+_ELECTRON_SOFTWARE_ALPHA_ARGS = ["--use-angle=swiftshader"]
+#: Environment variables that would stop Electron from starting as an app
+#: (ELECTRON_RUN_AS_NODE is set inside VS Code and other Electron apps'
+#: child processes, and turns the Electron binary into plain Node).
+_ELECTRON_ENV_DROP = ("ELECTRON_RUN_AS_NODE",)
+#: How long the browser may take to print its DevTools URL after launch.
+_LAUNCH_TIMEOUT = 30.0
+#: JS dialog types wbb accepts (all others are dismissed): leaving a page
+#: must never block navigate().
+_ACCEPTED_DIALOGS = ("beforeunload",)
+#: Headless Chrome's user-agent product token, and what it is sent as.
+_HEADLESS_UA_TOKEN = "HeadlessChrome/"
+_PLAIN_UA_TOKEN = "Chrome/"
+#: Lines of the browser's own output kept to explain a failed launch.
+_LAUNCH_OUTPUT_LINES = 20
+
+
+class _AutoState:
+    """What backend="auto" learned in this process."""
+
+    #: Why Electron failed to start, once it has: later "auto" bridges then
+    #: go straight to Chrome instead of failing (and waiting) again.
+    electron_failure: str | None = None
+    #: The "install Electron" tip is logged once per process.
+    hinted = False
+    #: Electron found no GPU here (it then renders in software).
+    electron_software = False
+
+
+def _chrome_available() -> bool:
+    try:
+        _find_chrome()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _electron_costs_more(transparent: bool, gpu: str) -> bool:
+    """Whether Electron would render this in its expensive software mode
+    (transparent page, no GPU), where Chrome uses less CPU."""
+    return transparent and (gpu == "off" or _AutoState.electron_software)
+
+
+def _auto_backend(transparent: bool = False, gpu: str = "auto") -> str:
+    """The backend "auto" stands for on this machine, right now.
+
+    Electron when it is already installed (it renders with a third of the
+    CPU and goes past 60 fps); otherwise Chrome, with a one-time tip on how
+    to get Electron; with no Chrome either, Electron, downloaded once.
+    Chrome also for transparent pages on a machine without a GPU.
+    """
+    from wbb.electron import ElectronUnavailable, installed_binary, supported
+
+    if env := os.environ.get(BACKEND_ENV):
+        if env not in BACKENDS:
+            raise ValueError(f"{BACKEND_ENV} must be one of {BACKENDS}, got {env!r}")
+        if env != "auto":
+            return env
+    electron_supported = supported()
+    if _electron_costs_more(transparent, gpu) and _chrome_available():
+        return "chrome"
+    if electron_supported and _AutoState.electron_failure is None:
+        try:
+            if installed_binary() is not None:
+                return "electron"
+        except ElectronUnavailable as exc:  # WBB_ELECTRON_PATH points nowhere
+            log.warning("%s; using Chrome", exc)
+            return "chrome"
+    if _chrome_available():
+        if electron_supported and _AutoState.electron_failure is None and not _AutoState.hinted:
+            _AutoState.hinted = True
+            log.warning(
+                "wbb is rendering with Chrome. The Electron backend uses about a "
+                "third of the CPU and reaches 140+ fps; install it once with "
+                "`%s -m wbb.electron install` (~120 MB) and wbb uses it "
+                "automatically. Pass backend='chrome' to keep Chrome and hide this.",
+                Path(sys.executable).name,
+            )
+        return "chrome"
+    if electron_supported and _AutoState.electron_failure is None:
+        log.warning("No Chrome/Chromium found; using the Electron backend instead.")
+        return "electron"
+    reason = (
+        f"Electron failed to start earlier: {_AutoState.electron_failure}"
+        if _AutoState.electron_failure
+        else "and there is no Electron build for this machine"
+    )
+    raise FileNotFoundError(
+        "Chrome/Chromium not found (install it or set CHROME_PATH), " + reason
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -330,14 +485,18 @@ class BrowserBridge:
         ``capture_size`` and show it with ``DisplayClient(scale=1 /
         capture_scale)`` for a full-size window (upscaled on the GPU).
     backend:
-        ``"chrome"`` (default): headless Chrome/Chromium from the system,
-        frames from the CDP screencast (at most 60 fps; JPEG or PNG
-        encoded by Chrome, decoded here). ``"electron"``: Electron's
-        offscreen rendering, raw frames with alpha and no encode/decode,
-        up to 240 fps (``screencast_max_fps``; 0 means 240). Electron is
-        downloaded once on first use and cached (see ``wbb.electron``).
+        ``"auto"`` (default): Electron if it is installed, else Chrome (and
+        Electron, downloaded once, when there is no Chrome either); if
+        Electron fails to start, Chrome. The ``WBB_BACKEND`` environment
+        variable can pin what "auto" means. ``"chrome"``: headless
+        Chrome/Chromium from the system, frames from the CDP screencast
+        (at most 60 fps; JPEG or PNG encoded by Chrome, decoded here).
+        ``"electron"``: Electron's offscreen rendering, raw frames with
+        alpha and no encode/decode, up to 240 fps (``screencast_max_fps``;
+        0 means 240), at about a third of Chrome's CPU. Downloaded once on
+        first use and cached (see ``wbb.electron``).
         ``screencast_format``/``screencast_quality`` do not apply to it;
-        ``transparent_background`` does.
+        ``transparent_background`` does. ``backend`` tells which one runs.
     gpu:
         ``"auto"`` (default): render on the GPU when Chrome can reach a
         real one, otherwise fall back to software. ``"on"``: require the
@@ -348,7 +507,8 @@ class BrowserBridge:
         Setting this explicitly to True enables input; False disables
         it; None (default) enables it.
     headless_args:
-        Extra Chrome command-line arguments.
+        Extra browser command-line switches (Chromium switches; Electron
+        accepts most of them too).
     """
 
     def __init__(
@@ -368,10 +528,12 @@ class BrowserBridge:
         screencast_frames_in_flight: int | None = None,
         gpu: str = "auto",
         capture_scale: float = 1.0,
-        backend: str = "chrome",
+        backend: str = "auto",
     ) -> None:
         if backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+        self._backend_choice = backend
+        #: The backend actually running; "auto" is resolved by start().
         self._backend = backend
         self._electron: Any = None  # wbb.electron._channel.FrameChannel while running
         if screencast_format not in ("jpeg", "png"):
@@ -408,13 +570,8 @@ class BrowserBridge:
         self._frame_seq = 0
         self._last_written_seq = 0
         self._stale_dropped = 0
-        if transparent_background and screencast_format != "png" and backend == "chrome":
-            log.warning(
-                "transparent_background=True with screencast_format=%r: JPEG has "
-                "no alpha channel, so every decoded pixel will be opaque. Use "
-                "screencast_format='png'.",
-                screencast_format,
-            )
+        if backend == "chrome":
+            self._warn_if_jpeg_transparency()
 
         # Header groups: id -> {header_name: value, ...}. Re-merged and
         # pushed to CDP as a single Network.setExtraHTTPHeaders call on
@@ -439,9 +596,62 @@ class BrowserBridge:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    @property
+    def backend(self) -> str:
+        """The backend in use ("chrome" or "electron"); "auto" before start()."""
+        return self._backend
+
+    def _warn_if_jpeg_transparency(self) -> None:
+        if self._transparent and self._screencast_format != "png":
+            log.warning(
+                "transparent_background=True with screencast_format=%r: JPEG has "
+                "no alpha channel, so every decoded pixel will be opaque. Use "
+                "screencast_format='png'.",
+                self._screencast_format,
+            )
+
+    async def _launch_backend(self) -> None:
+        """Launch the chosen backend; "auto" falls back from Electron to Chrome."""
+        auto = self._backend_choice == "auto"
+        if auto:
+            self._backend = _auto_backend(self._transparent, self._gpu)
+            if self._backend == "chrome":
+                self._warn_if_jpeg_transparency()
+        if not (auto and self._backend == "electron"):
+            await self._launch_checking_gpu()
+            return
+        try:
+            await self._launch_checking_gpu()
+        except Exception as exc:
+            await self.stop()
+            _AutoState.electron_failure = str(exc) or type(exc).__name__
+            if not _chrome_available():
+                raise
+            log.warning(
+                "Electron failed to start, so wbb uses Chrome for the rest of this "
+                "process. Reason: %s",
+                _AutoState.electron_failure,
+            )
+            self._backend = "chrome"
+            self._warn_if_jpeg_transparency()
+            await self._launch_checking_gpu()
+            return
+        if self._gpu_renderer is None:
+            if self._gpu != "off":  # found no GPU, rather than told not to use one
+                _AutoState.electron_software = True
+            if _electron_costs_more(self._transparent, self._gpu) and _chrome_available():
+                log.info(
+                    "No GPU for Electron; a transparent page costs less CPU in "
+                    "Chrome, so wbb uses Chrome here."
+                )
+                await self.stop()
+                self._backend = "chrome"
+                self._warn_if_jpeg_transparency()
+                await self._launch_checking_gpu()
+
     async def start(self) -> None:
-        """Launch Chrome, connect the CDP WebSocket, start the screencast."""
-        await self._launch_checking_gpu()
+        """Launch the browser, connect the CDP WebSocket, start the screencast."""
+        await self._launch_backend()
 
         if self._header_groups:
             await self._push_headers()
@@ -482,10 +692,17 @@ class BrowserBridge:
             await self._launch(use_gpu=True)
             renderer = await self.eval(_RENDERER_JS)
         except Exception as exc:
+            if isinstance(exc, BrowserExited) and exc.missing_libraries:
+                await self.stop()  # no GPU setting fixes that
+                raise
             if self._gpu == "on":
                 await self.stop()
-                raise RuntimeError(f"gpu='on': Chrome failed to start with the GPU: {exc}") from exc
-            log.info("GPU launch failed (%s); restarting Chrome without the GPU", exc)
+                raise RuntimeError(
+                    f"gpu='on': {self._process_name} failed to start with the GPU: {exc}"
+                ) from exc
+            log.info(
+                "GPU launch failed (%s); restarting %s without the GPU", exc, self._process_name
+            )
             await self.stop()
             await self._launch(use_gpu=False)
             return
@@ -493,16 +710,18 @@ class BrowserBridge:
             if self._gpu == "on":
                 await self.stop()
                 raise RuntimeError(
-                    f"gpu='on' but Chrome only has a software renderer ({renderer!r})"
+                    f"gpu='on' but {self._process_name} only has a software renderer ({renderer!r})"
                 )
             log.info(
-                "No hardware GPU renderer (%r); restarting Chrome without the GPU", renderer
+                "No hardware GPU renderer (%r); restarting %s without the GPU",
+                renderer,
+                self._process_name,
             )
             await self.stop()
             await self._launch(use_gpu=False)
             return
         self._gpu_renderer = renderer
-        log.info("Chrome renders on the GPU: %s", renderer)
+        log.info("%s renders on the GPU: %s", self._process_name, renderer)
 
     async def _launch(self, *, use_gpu: bool) -> None:
         """Start Chrome, connect, and attach to its page target."""
@@ -527,16 +746,30 @@ class BrowserBridge:
             # Emulation.setDefaultBackgroundColorOverride, sent below once
             # the session is attached.
             args += ["about:blank", *self._extra_args]
+        env = None
+        if self._backend == "electron":
+            env = {k: v for k, v in os.environ.items() if k not in _ELECTRON_ENV_DROP}
         log.debug("Launching: %s", " ".join(args))
         # Popen only forks/execs; nothing here waits on the child.
         self._proc = subprocess.Popen(  # noqa: ASYNC220
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=env,
         )
 
-        # Wait for Chrome to print its DevTools URL
-        ws_url = await asyncio.get_running_loop().run_in_executor(None, self._read_devtools_url)
+        # Wait for the browser to print its DevTools URL. Killing it on a
+        # timeout ends the read in the executor thread too.
+        try:
+            ws_url = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, self._read_devtools_url),
+                timeout=_LAUNCH_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            self._proc.kill()
+            raise RuntimeError(
+                f"{self._process_name} printed no DevTools URL within {_LAUNCH_TIMEOUT:g} s"
+            ) from None
         log.debug("DevTools URL: %s", ws_url)
 
         # From here on nobody reads Chrome's pipes. A 64 KiB pipe buffer
@@ -565,6 +798,8 @@ class BrowserBridge:
         await self._send("Runtime.enable")
         await self._send("Network.enable")
         await self._send("Target.setDiscoverTargets", discover=True)
+        if self._backend == "chrome":
+            await self._hide_headless_user_agent()
         if self._electron is not None:
             try:
                 await asyncio.wait_for(
@@ -575,6 +810,20 @@ class BrowserBridge:
                     "Electron started but never connected its frame channel; run with "
                     "logging at DEBUG to see its output."
                 ) from None
+
+    async def _hide_headless_user_agent(self) -> None:
+        """Send Chrome's normal user agent instead of "HeadlessChrome/...",
+        which some sites refuse (the Electron backend does the same)."""
+        try:
+            version = await self._send("Browser.getVersion")
+            ua = str(version.get("userAgent", ""))
+            if _HEADLESS_UA_TOKEN in ua:
+                await self._send(
+                    "Emulation.setUserAgentOverride",
+                    userAgent=ua.replace(_HEADLESS_UA_TOKEN, _PLAIN_UA_TOKEN),
+                )
+        except Exception as exc:  # cosmetic; never worth failing a launch over
+            log.debug("could not override the headless user agent: %s", exc)
 
     async def _electron_args(self, use_gpu: bool) -> list[str]:
         """Fetch Electron if needed, open the frame channel, build the command line."""
@@ -598,7 +847,6 @@ class BrowserBridge:
             "zoom": self._capture_scale,
             "fps": min(self._sfps, _ELECTRON_MAX_FPS) if self._sfps else _ELECTRON_MAX_FPS,
             "transparent": self._transparent,
-            "gpu": use_gpu,
         }
         args = [
             str(exe),
@@ -606,6 +854,8 @@ class BrowserBridge:
             "--remote-debugging-port=0",
             # Frames are exactly the window size, whatever the screen's scale.
             "--force-device-scale-factor=1",
+            # Containers often give /dev/shm only 64 MB (as for Chrome).
+            "--disable-dev-shm-usage",
         ]
         if sys.platform.startswith("linux"):
             # No display connection at all: works without X11/Wayland, and
@@ -613,7 +863,7 @@ class BrowserBridge:
             # fast as rendering through the desktop's display.
             args.append("--ozone-platform=headless")
         if not use_gpu:
-            args.append("--disable-gpu")
+            args += _ELECTRON_SOFTWARE_ALPHA_ARGS if self._transparent else _ELECTRON_SOFTWARE_ARGS
         return [*args, *self._extra_args, str(_ELECTRON_MAIN), f"--wbb-config={json.dumps(config)}"]
 
     async def _start_screencast(self) -> None:
@@ -735,15 +985,28 @@ class BrowserBridge:
         )
         self._drainer.start()
 
+    @property
+    def _process_name(self) -> str:
+        return "Electron" if self._backend == "electron" else "Chrome"
+
     def _read_devtools_url(self) -> str:
-        """Parse Chrome stderr for 'DevTools listening on ws://...'"""
+        """Parse the browser's stderr for 'DevTools listening on ws://...'.
+
+        If it exits first, the error carries the end of its output (the
+        actual reason, e.g. a missing system library).
+        """
         assert self._proc and self._proc.stderr
+        tail: list[str] = []
         for line in self._proc.stderr:
             decoded = line.decode(errors="replace")
             if "DevTools listening on" in decoded:
                 url: str = decoded.split("DevTools listening on")[-1].strip()
                 return url
-        raise RuntimeError("Chrome did not emit a DevTools URL")
+            if decoded.strip():
+                tail = [*tail, decoded.rstrip()][-_LAUNCH_OUTPUT_LINES:]
+        code = self._proc.wait()
+        exe = self._proc.args[0] if isinstance(self._proc.args, list) else str(self._proc.args)
+        raise _launch_failure(self._process_name, str(exe), code, tail)
 
     def _fail_pending(self, exc: BaseException) -> None:
         """Resolve every outstanding _send() future with *exc*.
@@ -950,6 +1213,23 @@ class BrowserBridge:
         elif method == "Runtime.exceptionThrown":
             desc = params.get("exceptionDetails", {}).get("text", "")
             await self._hooks.fire("error", description=desc)
+        elif method == "Page.javascriptDialogOpening":
+            # Answered from a task: awaiting the reply here would block the
+            # receive loop that delivers it.
+            self._fire_and_forget(self._answer_dialog(params))
+
+    async def _answer_dialog(self, params: dict[str, Any]) -> None:
+        """Answer a JS dialog the way the Electron backend does, so no page
+        ever waits for a person: alert/confirm/prompt are dismissed
+        (confirm() is false, prompt() is null) and "leave this page?" is
+        accepted, so navigate() is never blocked. Without an answer headless
+        Chrome would freeze the page until one came."""
+        kind = params.get("type", "")
+        log.debug("answering %s dialog: %r", kind, params.get("message", ""))
+        with suppress(Exception):
+            await self._send(
+                "Page.handleJavaScriptDialog", accept=kind in _ACCEPTED_DIALOGS
+            )
 
     async def _on_screencast_frame(self, message: str | dict[str, Any], seq: int) -> None:
         """Decode one screencast frame and commit it to the FrameBuffer.
