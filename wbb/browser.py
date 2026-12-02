@@ -201,6 +201,16 @@ _GPU_ARGS: dict[str, list[str]] = {
 }
 _GPU_ARGS_DEFAULT = ["--ignore-gpu-blocklist"]
 
+#: Keep the page running as if in the foreground. Headless Chrome can treat
+#: its page as a hidden tab (seen on macOS): timers throttled to once a
+#: second, requestAnimationFrame stopped, and so no screencast frames.
+#: The same set Puppeteer passes.
+_FOREGROUND_ARGS = [
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+]
+
 #: Substrings (lowercase) of WebGL renderer names that mean "software".
 _SOFTWARE_RENDERERS = ("swiftshader", "llvmpipe", "softpipe", "software", "basic render")
 
@@ -736,6 +746,7 @@ class BrowserBridge:
                 "--no-sandbox",
                 *(_gpu_args() if use_gpu else ["--disable-gpu"]),
                 "--disable-dev-shm-usage",
+                *_FOREGROUND_ARGS,
                 f"--window-size={self._width},{self._height}",
                 "--remote-debugging-port=0",  # OS-assigned port
             ]
