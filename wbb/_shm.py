@@ -20,6 +20,18 @@ from multiprocessing.shared_memory import SharedMemory
 
 log = logging.getLogger(__name__)
 
+#: Only POSIX SharedMemory registers segments with the resource tracker;
+#: on Windows a named mapping dies with its last handle and the tracker
+#: can't even start there.
+_TRACKED = os.name == "posix"
+
+
+def _untrack(shm: SharedMemory) -> None:
+    """Keep this process's resource tracker from unlinking a segment it
+    only attached to (see ShmSegment's "Resource-tracker note")."""
+    if _TRACKED:
+        resource_tracker.unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]
+
 
 def unlink_if_exists(name: str) -> bool:
     """Remove a POSIX shared-memory segment if it is there. Never raises.
@@ -88,7 +100,7 @@ def _open_segment(
     if on_conflict == "attach":
         existing = SharedMemory(name=name, create=False)
         if existing.size >= size:
-            resource_tracker.unregister(existing._name, "shared_memory")  # type: ignore[attr-defined]
+            _untrack(existing)
             return existing
         existing.close()
         log.warning(
@@ -171,7 +183,7 @@ class ShmSegment:
             # Opt this process's tracker out of unlink duty for a segment
             # it merely attached to — see class docstring "Resource-
             # tracker note" above for why this is necessary.
-            resource_tracker.unregister(self._shm._name, "shared_memory")  # type: ignore[attr-defined]
+            _untrack(self._shm)
 
     @property
     def buf(self) -> memoryview:

@@ -134,9 +134,14 @@ class FrameBuffer:
             f"{name}_meta", _META_SIZE, attach=attach, on_conflict=on_conflict
         )
 
-        # numpy views (zero-copy) into each buffer
-        self._arr_a = np.frombuffer(self._shm_a.buf, dtype=np.uint8).reshape((height, width, 4))
-        self._arr_b = np.frombuffer(self._shm_b.buf, dtype=np.uint8).reshape((height, width, 4))
+        # numpy views (zero-copy) into each buffer. `count`: macOS rounds a
+        # segment up to whole pages, so the mapping can be longer than a frame.
+        self._arr_a = np.frombuffer(self._shm_a.buf, dtype=np.uint8, count=self._frame_bytes).reshape(
+            (height, width, 4)
+        )
+        self._arr_b = np.frombuffer(self._shm_b.buf, dtype=np.uint8, count=self._frame_bytes).reshape(
+            (height, width, 4)
+        )
         self._poll_interval = poll_interval
         self._wake = SharedWake(
             np.frombuffer(self._shm_meta.buf, dtype=np.uint32, count=1, offset=_WAKE_OFFSET),

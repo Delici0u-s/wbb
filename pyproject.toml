@@ -105,5 +105,5 @@ strict = true
 files = ["wbb"]
 
 [[tool.mypy.overrides]]
-module = ["gi", "gi.*", "cairo", "scipy.*", "sdl2", "sdl2.*", "Xlib", "Xlib.*", "pydbus", "turbojpeg"]
+module = ["gi", "gi.*", "cairo", "scipy.*", "sdl2", "sdl2.*", "Xlib", "Xlib.*", "pydbus", "turbojpeg", "cv2", "cv2.*", "certifi"]
 ignore_missing_imports = true
