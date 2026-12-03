@@ -317,6 +317,48 @@ def test_unwritable_cache_is_explained(tmp_path, monkeypatch) -> None:
         _fetch.ensure_electron()
 
 
+@pytest.fixture
+def fake_release(tmp_path, monkeypatch) -> Path:
+    """ensure_electron() against a tiny local "release" instead of GitHub.
+    Returns the install directory it will use."""
+    import hashlib
+    import zipfile
+
+    tgt = _fetch.target()
+    binary = _fetch._BINARY[tgt.split("-")[0]]
+    archive = tmp_path / "release.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(binary, b"#!/bin/sh\n")
+    data = archive.read_bytes()
+
+    monkeypatch.setenv("WBB_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("WBB_ELECTRON_PATH", raising=False)
+    monkeypatch.setitem(_fetch._SHA256, tgt, hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(_fetch, "_download", lambda url, dest: dest.write_bytes(data))
+    if tgt.startswith("darwin"):  # ditto is macOS-only; zipfile is enough here
+        monkeypatch.setattr(
+            _fetch, "_extract",
+            lambda a, d, os_name: zipfile.ZipFile(a).extractall(d),
+        )
+    return _fetch._install_dir(_fetch.ELECTRON_VERSION, tgt)
+
+
+def test_install_replaces_an_incomplete_install(fake_release) -> None:
+    """A folder left without the binary (an interrupted install, a manual
+    delete) is replaced, not mistaken for another process's finished one."""
+    fake_release.mkdir(parents=True)
+    (fake_release / "leftover").write_text("")
+    binary = _fetch.ensure_electron()
+    assert binary.exists()
+    assert not (fake_release / "leftover").exists()
+
+
+def test_install_twice_downloads_once(fake_release, monkeypatch) -> None:
+    first = _fetch.ensure_electron()
+    monkeypatch.setattr(_fetch, "_download", lambda url, dest: pytest.fail("downloaded again"))
+    assert _fetch.ensure_electron() == first
+
+
 @pytest.mark.parametrize("transparent,expected", [(True, ["electron", "chrome"]), (False, ["electron"])])
 def test_auto_learns_there_is_no_gpu(machine, shm_name, monkeypatch, transparent, expected) -> None:
     machine["electron"] = Path("/opt/electron")

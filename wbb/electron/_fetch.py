@@ -275,15 +275,18 @@ def ensure_electron(version: str = ELECTRON_VERSION) -> Path:
                 f"could not unpack Electron into {final.parent}: {exc}. Free some "
                 "disk space or set WBB_CACHE_DIR to another directory"
             ) from exc
+        if not (staging / _BINARY[os_name]).exists():
+            raise ElectronUnavailable(f"Electron archive did not contain {_BINARY[os_name]}")
+        binary = final / _BINARY[os_name]
+        if final.exists() and not binary.exists():
+            # Left without its binary (an interrupted install, a manual
+            # delete). A finished install always has it: rename is atomic.
+            shutil.rmtree(final, ignore_errors=True)
         try:
             staging.rename(final)
         except OSError as exc:
             # Another process finished first; theirs is as good as ours.
-            if not final.exists():
+            if not binary.exists():
                 raise ElectronUnavailable(f"could not install Electron in {final}: {exc}") from exc
-    binary = final / _BINARY[os_name]
-    if not binary.exists():
-        shutil.rmtree(final, ignore_errors=True)
-        raise ElectronUnavailable(f"Electron archive did not contain {binary.name}")
     log.warning("Electron %s installed in %s", version, final)
     return binary
